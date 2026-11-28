@@ -1,142 +1,142 @@
-# Kaivo 微服务运行库
+# Kaivo microservice runtime
 
-`github.com/Kaivodev/servicekit` 提供各私有服务共用的运行基础，采用官方 grpc-go。业务处理、用户认证、RBAC、资金模型、业务表结构与迁移仍由服务仓库维护；签名事件与已用认证证明的辅助只操作服务传入的表。
+`github.com/Kaivodev/servicekit` provides the runtime shared by private services and uses official grpc-go. Service repositories own business logic, user authentication, RBAC, financial models, business schemas and migrations. Helpers for signed events and spent assertions operate only on tables supplied by the service.
 
-- `config`：集中校验 `AIPAY_*` 配置；服务端必须提供 PostgreSQL、传输身份配置和明确的调用方名单。缓存 Redis 可选。在 `production` 环境中，缓存 Redis 和队列 Redis 的连接地址都必须使用 `rediss://`。`AIPAY_ENVIRONMENT` 由 `config.ParseEnvironment` 统一解析，只取 `development`、`test` 或 `production`，未设置按 `production` 处理，其他值（含已移除的 `staging`）启动失败。放宽开关分两档：`IsDevelopment()` 只在 `development` 下成立，`IsDevelopmentOrTest()` 在 `development` 和 `test` 下成立。
-- `mtls` / `rpc`：TLS 1.3、双向证书链校验、DNS 校验与 `spiffe://<trust-domain>/service/<name>` 身份绑定；连接复用、unary 超时、调用取消、报文大小限制、关联 ID 和访问日志。
-- `postgres` / `redis`：连接池和有界关闭；schema 版本、dirty 标记和服务属主校验。
-- `migration`：显式执行服务自身内嵌迁移；数据库级锁串行验证属主与执行迁移，拒绝跨服务和无属主的既有迁移历史。
-- `queue`：专用 Redis 的显式 Asynq producer/worker、重试策略、就绪和有界排空；handler 与 outbox 由业务属主提供。
-- `cli`：`serve`、`version`、`healthcheck`、`migrate up|down|version`。`down` 只回滚最近一次迁移，可能删除数据。
-- `authz`：服务端方法级授权。`LoadPolicies(eventsv1.File_….Services().ByName(…), …)` 从生成 SDK 的服务描述读取 `(aipay.authz.v1.policy)`，任何方法缺少合法策略即启动失败；拦截器按传输层验证的服务身份匹配调用方规则，按要求核验 IAM 认证证明（紧凑 JWS ES256、`kid` 查本服务配置的 JWKS 公钥登记表、签发方、60 秒有效期、受众、权限、`amr` 含 `mfa` 与 `auth_time` 时限），单次使用的方法在调用业务前经 `ReplayGuard` 记录 `jti`（提供 PostgreSQL 实现）。`acting_scope` 按账户模型严格解析（`platform`、`account`、`business`、`application`；缺少所需 ID、类型未知、个人账户带组织 ID、出现其他成员或商户应用不在应用范围时一律拒绝）。核验结果以只读 `authz.Call` 交给业务：`Account()` 给出可信的资金账户，`RequireScope(authz.ScopeAccount)` 用于余额、地址簿、提现等账户级资金方法，业务或应用范围的角色因此不能借同一账户取得资金权限。原始证明从 metadata 中移除；拒绝只记录稳定原因，不记录证明内容。`rpc.ServerOptions.Authorizer` 为空时，除健康检查外的方法一律拒绝。
-- `signing`：业务签名器（ECDSA P-256、SHA-256、DER）。生产使用 `KMSKey` 适配的不可导出密钥，签名后本地复核；内存签名器只能经 `signing.Open` 在 `AIPAY_ENVIRONMENT=development` 下取得，未设置环境即按生产拒绝。`PublicKeys` 读取 JWKS，拒绝含私钥成员的文件。
-- `eventstream`：签名事件。产生端排序器在一个事务内锁流头、按 outbox 顺序分配连续序号、串接 `prev_digest`、签名并一次写入；`Reader` 按流清单限定接收方提供 `ListEvents`/`GetStreamHead`；接收端 `Puller` 校验序号、链、载荷摘要、签名与已知类型，校验通过的信封与游标同事务写入 inbox，任何失败都保存已验证前缀并把流置为停止，`CheckHead` 发现产生方历史回退或分叉同样停止；`Inbox` 在业务事务中一次性记录处理结果。表名由服务提供，列遵循数据库设计的共用模板。
-- `marketdata`：行情采集（A134）。按域调度 OKX、Binance、Coinbase、Kraken 四个公开来源，以及前 20 条挂单的筛选、精确中位数、最少样本、同分钟重试、原始响应摘要和指标。CNY/USDT 每分钟一次，USDT/USD 每 5 分钟一次。本包不访问数据库，结果交给服务实现的 `Sink`，由服务写入本域行情表；报价、放币和汇率登记的判断也由服务负责。
-- `egressproxy`、`cmd/egress-proxy`：每个命名空间一个出站代理。只接受到白名单主机 443 端口的 CONNECT，只解析 IPv4；解析结果里有私网、回环、链路本地或保留地址时拒绝连接，并直接连接已检查的 IP。不解密 TLS，只输出 JSON 连接日志。`AIPAY_EGRESS_PROXY_TEST_ONLY_ALLOW_CIDRS` 只在 `development` 下有效。
-- `approval`：审批摘要 `SHA-256("AIPAY-APPROVAL-V1" || 规范请求)` 与 WebAuthn 断言校验（`webauthn.get`、`challenge`、来源、RP ID、UP/UV 标志、签名计数、COSE ES256 公钥、过期、自批与重复审批人）。签名计数恒为 0 的同步型 passkey 在已记录计数也为 0 时接受；计数一旦不为 0 就必须严格递增，回到 0 视为回退。
+- `config` validates `AIPAY_*` settings in one place. Servers require PostgreSQL, transport identity settings and an explicit caller allowlist. Redis caching is optional. In `production`, both cache and queue Redis URLs must use `rediss://`. `config.ParseEnvironment` accepts only `development`, `test` and `production` for `AIPAY_ENVIRONMENT`. An unset value defaults to `production`. Other values, including the retired `staging`, prevent startup. `IsDevelopment()` is true only in `development`. `IsDevelopmentOrTest()` is true in both `development` and `test`.
+- `mtls` / `rpc` provide TLS 1.3, mutual certificate chain verification, DNS checks and binding to a `spiffe://<trust-domain>/service/<name>` identity. They support connection reuse, unary timeouts, cancellation, message size limits, correlation IDs and access logs.
+- `postgres` / `redis` provide connection pools and bounded shutdown, with checks for schema version, dirty state and service ownership.
+- `migration` explicitly runs a service's embedded migrations. A database-level lock serializes ownership checks and migrations. Existing migration history must have an owner and belong to the same service.
+- `queue` provides explicit Asynq producers and workers on dedicated Redis, with retry policies, readiness checks and bounded draining. The service supplies the handler and outbox.
+- `cli` provides `serve`, `version`, `healthcheck` and `migrate up|down|version`. `down` rolls back only the latest migration and can delete data.
+- `authz` enforces per-method authorization on the server. `LoadPolicies(eventsv1.File_….Services().ByName(…), …)` reads `(aipay.authz.v1.policy)` from the generated SDK service descriptor. Startup fails if any method lacks a valid policy. The interceptor matches caller rules against the transport-verified service identity. When required, it verifies the IAM assertion using compact JWS ES256 and the public key selected by `kid` from the service's configured JWKS registry. Checks cover the issuer, 60-second lifetime, audience and permissions. When MFA is required, `amr` must include `mfa` and `auth_time` must meet the time limit. For single-use methods, `ReplayGuard` records `jti` before the handler runs. A PostgreSQL implementation is available. `acting_scope` follows the account model strictly (`platform`, `account`, `business`, `application`). It rejects missing required IDs, unknown types, organization IDs on personal accounts, unexpected members and merchant applications outside application scope. The handler receives a read-only `authz.Call`. `Account()` returns the verified funds account. Account-level operations such as balance, address book and withdrawal use `RequireScope(authz.ScopeAccount)` so a business or application role cannot gain access to funds through the same account. The interceptor removes the raw assertion from metadata and logs only a stable reason for a denial. An unset `rpc.ServerOptions.Authorizer` denies every method except health checks.
+- `signing` signs business data using ECDSA P-256, SHA-256 and DER. Production uses non-exportable keys through `KMSKey` and verifies each signature locally. `signing.Open` provides an in-memory signer only under `AIPAY_ENVIRONMENT=development`. An unset environment uses production rules. `PublicKeys` reads JWKS and rejects files containing private key members.
+- `eventstream` handles signed events. In one transaction, the producer's sequencer locks the stream head, assigns consecutive numbers in outbox order, links each event with `prev_digest`, signs the events and writes the batch. `Reader` exposes `ListEvents`/`GetStreamHead` only to receivers listed for the stream. The receiver's `Puller` checks sequence numbers, chain continuity, payload digests, signatures and known types. It writes verified envelopes to the inbox and updates the cursor in one transaction. On any failure it saves the verified prefix and stops the stream. `CheckHead` also stops the stream if the producer's history rolls back or forks. `Inbox` records each processing result once in the business transaction. The service supplies the table names. Columns follow the shared database design template.
+- `marketdata` collects market data under A134. It schedules four public sources by domain (OKX, Binance, Coinbase and Kraken), filters the top 20 listings, computes an exact median, enforces a minimum sample count, retries within the same minute and records raw response digests and metrics. It samples CNY/USDT every minute and USDT/USD every 5 minutes. The package has no database access. Each service implements `Sink` to write results to its own market data tables and decides when to quote, release funds or register a rate.
+- `egressproxy` and `cmd/egress-proxy` provide one egress proxy per namespace. The proxy accepts CONNECT only to allowlisted hosts on port 443 and resolves only IPv4. It rejects a host if any result is private, loopback, link-local or reserved, and connects directly to the checked IP. It passes TLS through and emits only JSON connection logs. `AIPAY_EGRESS_PROXY_TEST_ONLY_ALLOW_CIDRS` takes effect only in `development`.
+- `approval` computes the approval digest `SHA-256("AIPAY-APPROVAL-V1" || canonicalRequest)` and verifies WebAuthn assertions. Checks cover `webauthn.get`, `challenge`, origin, RP ID, UP/UV flags, signature counter, COSE ES256 public key, expiration, self-approval and duplicate approvers. A synced passkey whose counter is always 0 is accepted while the recorded counter is also 0. Once nonzero, the counter must strictly increase. A return to 0 counts as a rollback.
 
-契约来自固定版本的 `github.com/Kaivodev/protobuf`：方法策略直接读取生成的 `aipay.authz.v1` 选项类型，新版本契约里本库尚不执行的策略字段会让加载失败；事件信封就是 `aipay.events.v1.SignedEvent`，`eventstream.Reader` 直接实现 `EventStreamServiceServer`（调用方取自授权上下文），`Puller` 直接使用生成的客户端；审批断言为 `aipay.approval.v1.WebAuthnAssertion`。签名事件与审批的测试使用 SDK 的 `testvectors`。`authz/authztest` 只为本库测试构造带策略的测试服务。
+The contracts come from a pinned version of `github.com/Kaivodev/protobuf`. Method policies use the generated `aipay.authz.v1` option type directly. Loading fails if a newer contract has a policy field the library cannot enforce. The event envelope is `aipay.events.v1.SignedEvent`. `eventstream.Reader` implements `EventStreamServiceServer` directly and reads the caller from the authorization context. `Puller` uses the generated client directly. The approval assertion is `aipay.approval.v1.WebAuthnAssertion`. Signed event and approval tests use the SDK's `testvectors`. `authz/authztest` builds services with method policies only for this library's tests.
 
-自 `v0.6.0` 起，`authz.Claims` 支持 `CommandSHA256`、`SessionID`、`WebEntry`，已验签的 `Assertion` 通过同名只读方法返回。命令摘要为 64 位小写十六进制 SHA-256，会话 ID 为规范小写 UUIDv7，入口使用 `authz.WebEntryPlatformAdmin` / `authz.WebEntryUpstreamPortal`；旧证明可省略，访问器返回空值。签发与接收均检查格式，显式空值、null、错误类型或未知入口拒绝，不把未知入口默认为管理端。
+Since `v0.6.0`, `authz.Claims` supports `CommandSHA256`, `SessionID` and `WebEntry`. The verified `Assertion` exposes read-only methods of the same names. The command digest is a 64-character lowercase hexadecimal SHA-256 value. The session ID is a canonical lowercase UUIDv7. The entry point is `authz.WebEntryPlatformAdmin` or `authz.WebEntryUpstreamPortal`. Older assertions may omit these claims, in which case the accessors return empty values. Both issuer and receiver reject explicitly empty values, nulls, incorrect types and unknown entry points. Unknown entries never default to the admin portal.
 
 In v0.14.0, IAM can include `telegram_bot` when `amr` contains `telegram` and `web_entry` is absent. If present, the claim must be `"merchant"` or `"upstream"`. `Assertion.TelegramBot()` returns the verified value or an empty string when omitted. `UpstreamBot()` identifies the seller bot. `MerchantBot()` also recognizes legacy Telegram assertions that omit the claim. Merchant-side owners call `call.DenyUpstreamBot()` or `authz.DenyUpstreamBot(a)` and map `authz.ErrUpstreamBotAssertion` to `PermissionDenied`. The guard returns nil for calls without an assertion.
 
-这些声明不自动开放业务：属主须按方法要求其存在，重算完整命令摘要并核对入口、认证方式、作用域与资源归属；`RequestFingerprint()` 不能代替命令摘要。公共库不读取会话数据库、不提供即时撤销、不编码 collection 请求，也不更改 MFA_RECENT/SINGLE_USE 策略。本地签发及真实 mTLS 测试只验证公共库，不代表平台登录或 collection 业务接通。
+Services must require these claims as appropriate for each method, recompute the full command digest and check the entry point, authentication method, scope and resource ownership. `RequestFingerprint()` cannot substitute for the command digest. The library does not read the session database, provide immediate revocation, encode collection requests or change MFA_RECENT/SINGLE_USE policies. Local issuance and real mTLS tests cover the shared library only. They do not verify platform login or collection workflows.
 
-组装根显式构造资源并注册业务 RPC；框架不自动发现业务。当前各私有服务仅注册标准 gRPC Health，空服务名表示进程及依赖就绪；不存在的业务服务返回 `NOT_FOUND`，不会报告业务可用。调用方身份仅证明服务身份，不能替代用户权限或资源范围检查。
+The composition root explicitly constructs resources and registers business RPCs. The framework does not discover business handlers automatically. The private services currently register only standard gRPC Health. An empty service name reports readiness of the process and its dependencies. An unknown business service returns `NOT_FOUND`. Caller identity authenticates the service only. Handlers must still check user permissions and resource scope.
 
-就绪检查覆盖数据库连接、schema 和已配置的 Redis。SIGINT/SIGTERM 后先标记不就绪，再排空 RPC，最后关闭连接池；到期强制退出并返回失败。unary 默认 5 秒、报文默认 1 MiB、停机默认 15 秒。流式 RPC 由调用者控制总时长，业务流必须传递并响应 context；健康 Watch 允许长期保持。客户端不配置应用层自动重试，业务重试必须结合幂等设计。
+Readiness checks cover database connectivity, the schema and any configured Redis instance. On SIGINT/SIGTERM the server marks itself unready, drains RPCs and closes connection pools. It forces an exit with failure at the deadline. Defaults are 5 seconds for unary calls, 1 MiB per message and 15 seconds for shutdown. The caller controls the total duration of streaming RPCs. Business streams must propagate and honor the context. A health Watch may be long-lived. The client has no automatic application-level retries. Services must account for idempotency when retrying.
 
-## 传输与调用方身份
+## Transport and caller identity
 
-本机与 Compose 默认使用 TLS 1.3 双向认证。K8s 显式选择明文 gRPC，每个 Pod 使用同名 ServiceAccount，分别为每个调用目标投射一个令牌文件，设置 `audience: kaivo:<目标服务>`、`expirationSeconds: 600`。配置约定见[架构决策 A129](https://github.com/Kaivodev/docs/blob/main/plan/decisions.md)。
+Native and Compose deployments default to mutual TLS 1.3. K8s explicitly selects plaintext gRPC. Each Pod uses a ServiceAccount with the same name and projects one token file per target service with `audience: kaivo:<target-service>` and `expirationSeconds: 600`. See [architecture decision A129](https://github.com/Kaivodev/docs/blob/main/plan/decisions.md).
 
-| 配置键 | 用法 |
+| Configuration key | Usage |
 | --- | --- |
-| `AIPAY_RPC_TRANSPORT` | 默认 `mtls`，K8s 设为 `plaintext` |
-| `AIPAY_TLS_CA_FILE`、`AIPAY_TLS_CERT_FILE`、`AIPAY_TLS_KEY_FILE` | mTLS 必填，校验证书链、目标主机名与 SPIFFE 服务身份 |
-| `AIPAY_RPC_TOKEN_DIR` | 明文业务进程必填。调用目标 X 时从此目录读取文件 X |
-| `AIPAY_RPC_TOKEN_JWKS_FILE` | 明文服务端必填。挂载集群 ServiceAccount 签发方的公钥集 |
-| `AIPAY_RPC_TOKEN_ISSUER` | 明文服务端必填，必须与令牌的 `iss` 完全相同 |
-| `AIPAY_RPC_SERVICE_NAMESPACES` | 明文业务进程必填，例如 `iam=kaivo-business,ledger=kaivo-ledger`。键为服务名，与 SA 名相同 |
+| `AIPAY_RPC_TRANSPORT` | Defaults to `mtls`. Set to `plaintext` for K8s. |
+| `AIPAY_TLS_CA_FILE`, `AIPAY_TLS_CERT_FILE`, `AIPAY_TLS_KEY_FILE` | Required for mTLS. Used to verify the certificate chain, target hostname and SPIFFE service identity. |
+| `AIPAY_RPC_TOKEN_DIR` | Required for service processes using plaintext. A call to target X reads file X from this directory. |
+| `AIPAY_RPC_TOKEN_JWKS_FILE` | Required for plaintext servers. Mount the public key set of the cluster's ServiceAccount issuer. |
+| `AIPAY_RPC_TOKEN_ISSUER` | Required for plaintext servers. Must match the token's `iss` exactly. |
+| `AIPAY_RPC_SERVICE_NAMESPACES` | Required for service processes using plaintext, for example `iam=kaivo-business,ledger=kaivo-ledger`. Each key is the service name, which matches the ServiceAccount name. |
 
-混用 mTLS 身份材料与令牌配置会导致启动失败。组装根调用 `rpc.LoadTransport(cfg, service)`，将返回的传输对象交给 `rpc.NewServer`、`rpc.Connect` 和 `authz.Options.Peer`。仅发起调用的进程可用 `rpc.LoadClientTransport(service, os.Getenv)`，只需客户端侧配置。将 `transport.Check` 加入就绪检查，并随进程启动 `transport.Watch(ctx, cfg.TLS.ReloadInterval, log)`。明文服务端检查令牌目录可读和 JWKS 可用，轮换失败时保留上一次有效公钥并报告未就绪。
+Startup fails if mTLS identity material and token settings are mixed. The composition root calls `rpc.LoadTransport(cfg, service)` and passes the returned transport to `rpc.NewServer`, `rpc.Connect` and `authz.Options.Peer`. Client-only processes can use `rpc.LoadClientTransport(service, os.Getenv)` with only client settings. Add `transport.Check` to readiness checks and start `transport.Watch(ctx, cfg.TLS.ReloadInterval, log)` with the process. Plaintext servers check that the token directory is readable and the JWKS is usable. If rotation fails, they retain the last valid public keys and report unready.
 
-每次 unary 调用或创建 stream 时，客户端按文件的修改时间、大小及文件身份复用缓存。文件缺失或为空会终止本次调用。服务端在方法授权前验证 `x-kaivo-service-token`，只接受按 `kid` 选取公钥的三段式 RS256 或 ES256 签名。除签发方外，还要核对以下声明。
+On each unary call or new stream, the client reuses its cache if the file's modification time, size and identity match. A missing or empty file aborts the call. Before method authorization, the server verifies `x-kaivo-service-token`. It accepts only three-part RS256 or ES256 tokens signed with the key selected by `kid`. In addition to the issuer, it checks the following claims.
 
-- `aud` 为字符串或字符串数组，须包含精确的 `kaivo:<本服务>`。
-- `exp`、`nbf`、`iat` 均必填，允许 30 秒时钟偏差。
-- `sub` 必须为 `system:serviceaccount:<命名空间>:<服务名>`。如果有 `kubernetes.io` 声明，其中的 `namespace` 和 `serviceaccount.name` 必须与主题一致。命名空间必须与该服务登记的值相同。
+- `aud` must be a string or an array of strings and contain the exact value `kaivo:<this-service>`.
+- `exp`, `nbf` and `iat` are all required. The allowed clock skew is 30 seconds.
+- `sub` must be `system:serviceaccount:<namespace>:<service-name>`. If the `kubernetes.io` claim is present, its `namespace` and `serviceaccount.name` must match the subject. The namespace must match the one registered for the service.
 
-验证成功后移除令牌 metadata。监听器检查 `AIPAY_RPC_ALLOWED_PEERS`，随后 protobuf 方法策略、IAM 证明和事件流接收方 ACL 使用同一个已验证的服务名。明文模式的 `grpc.health.v1.Health` 免令牌，kubelet 的原生 gRPC 探针可直接访问服务端口。空服务名报告就绪状态，`healthcheck` 子命令走同一路径。
+After verification, the server removes the token from metadata. The listener checks `AIPAY_RPC_ALLOWED_PEERS`. The protobuf method policy, IAM assertion and event stream receiver ACL then use the same verified service name. In plaintext mode, `grpc.health.v1.Health` is token-exempt so the native kubelet gRPC probe can use the service port directly. An empty service name reports readiness. The `healthcheck` subcommand uses the same path.
 
-明文网络上的业务数据、IAM 证明和服务令牌都可被抓包。持有令牌的人可在其有效窗口内向同一目标重放。部署应按调用关系设置 NetworkPolicy，使用短期、限定受众的令牌并收紧节点访问权限。
+On a plaintext network, packet capture can expose business data, IAM assertions and service tokens. A token holder can replay it against the same target while it is valid. Set NetworkPolicy according to which services call each other, use short-lived audience-bound tokens and restrict node access.
 
-## 使用与验证
+## Usage and verification
 
-Native, Compose and Kubernetes run separate trade and verification gateways with Rust ABI v3 plugins. Native defaults to mTLS. With `stack transport plaintext`, both gateways authenticate gRPC calls using short-lived service tokens. Kubernetes requires both gateway addresses in the payment and reconciliation ConfigMaps. [Kubernetes setup](dev/README.md#kubernetes-gateway-overlay) · [Demo prerequisites](dev/demo.md)
+Native, Compose and Kubernetes run separate trade and verification gateways with Rust ABI v3 plugins. Native defaults to mTLS. With `stack transport plaintext`, both gateways authenticate gRPC calls using short-lived service tokens. Kubernetes requires both gateway addresses in the payment and reconciliation ConfigMaps. See [Kubernetes setup](dev/README.md#kubernetes-gateway-overlay) and [Demo prerequisites](dev/demo.md).
 
-生产使用已发布固定版本，各服务示例配置位于自身 `.env.example`。CI 的只读 `AIPAY_MODULES_TOKEN` 需要读取 observability、protobuf 和 dev/tools 固定使用的已发布 servicekit。本机也可使用 Git 凭据。
+Pin a released version in production. Each service provides sample settings in its own `.env.example`. The read-only CI token `AIPAY_MODULES_TOKEN` needs access to observability, protobuf and the servicekit release pinned by dev/tools. Local builds can also use Git credentials.
 
 ```sh
 make fmt check build
-# 仅对隔离的测试实例执行
+# Run only against isolated test instances
 AIPAY_TEST_DATABASE_URL=... AIPAY_TEST_REDIS_URL=... make test-integration
-# 同级工作区五服务的完整进程验证；只创建并销毁自己的临时数据库实例
+# Test all five sibling services as real processes. The script creates and destroys only its own temporary database instance.
 python3 script/test-workspace.py --workspace .. --postgres-bin /path/to/postgresql/bin
 ```
 
-真实 TCP 测试覆盖 TLS、服务名单、错误 CA/主机名、无客户端证书、明文拒绝、关联 ID、健康 Watch、依赖故障、消息限制、取消、正常排空及超时退出。存储测试覆盖迁移锁、属主、回滚、dirty/schema 版本和关闭期限。工作区脚本另外启动五个真实服务，检查错误配置、依赖中断、恢复、日志和 SIGTERM。
+Tests over real TCP cover TLS, service allowlists, incorrect CAs and hostnames, missing client certificates, plaintext rejection, correlation IDs, health Watch, dependency failures, message limits, cancellation, graceful draining and forced exit at the deadline. Storage tests cover migration locks, ownership, rollback, dirty state, schema version and shutdown deadlines. The workspace script also starts five real services and checks invalid configuration, dependency outages, recovery, logs and SIGTERM.
 
-开发证书仅用于本机，默认 7 天；输出目录必须不存在，证书和私钥权限为 0600：
+Development certificates are for local use and default to 7 days. The output directory must not already exist. Certificates and private keys use mode 0600.
 
 ```sh
 mkdir -p ../.local
 go run ./cmd/devcert --out ../.local/certs
 ```
 
-部署时提供本服务证书、私钥及 CA 信任链，不能分发开发 CA 私钥。组装根运行 `material.Watch(ctx, cfg.TLS.ReloadInterval, log)`（`AIPAY_TLS_RELOAD_INTERVAL`，默认 30 秒）即可热加载：文件变化且新材料有效（服务身份一致、链可信、不少于原有的密钥用途）时原子替换，此后的握手使用新证书与信任链，已建立的连接保持原身份，直到服务端按 `AIPAY_RPC_MAX_CONNECTION_AGE`（默认 54 分钟，上限 1 小时）发出 GOAWAY，再经 `AIPAY_RPC_MAX_CONNECTION_AGE_GRACE`（默认 30 秒）让进行中的调用结束；客户端随后重新握手。grpc-go 会给时长加 ±10% 抖动，默认值加上宽限后每条连接仍不超过 1 小时。健康 Watch 这类长流也会在此时结束，调用方需重新建立。无效或写到一半的文件不会替换当前材料。`material.Check` 可加入就绪检查，证书过期即不就绪。本库未实现证书签发、撤销查询或服务发现。生产监听地址必须配合私网、防火墙和最小调用方名单。每个进程独立日志目录，敏感信息不得拼入自由文本。
+Deploy each service with its certificate, private key and CA trust chain. Never distribute the development CA private key. The composition root enables hot reload with `material.Watch(ctx, cfg.TLS.ReloadInterval, log)` (`AIPAY_TLS_RELOAD_INTERVAL`, default 30 seconds). When files change, it atomically replaces the material if the service identity matches, the chain is trusted and all previous key usages are still present. New handshakes use the new certificate and trust chain. Established connections keep their original identity until the server sends GOAWAY after `AIPAY_RPC_MAX_CONNECTION_AGE` (default 54 minutes, maximum 1 hour). Calls in progress have `AIPAY_RPC_MAX_CONNECTION_AGE_GRACE` (default 30 seconds) to finish before the client performs a new handshake. grpc-go adds ±10% jitter to the age. With the defaults, each connection stays within 1 hour including grace. Long-lived streams such as health Watch also end then and callers must reopen them. Invalid or partially written files leave the current material in place. Add `material.Check` to readiness checks to report unready when a certificate expires. The library does not issue certificates, check revocation or discover services. In production, use private networking, a firewall and a minimal caller allowlist for listeners. Give each process its own log directory and keep sensitive values out of free-text logs.
 
-## 追踪与任务
+## Tracing and tasks
 
-服务启动时创建 observability/tracing Runtime；`rpc.ServerOptions.TracerProvider` / `ClientOptions.TracerProvider` 显式注入官方 otelgrpc StatsHandler。mTLS 先验证对端服务身份，再接收 W3C 上下文；trace ID 只用于关联。配置和采样约定见 [observability](https://github.com/Kaivodev/observability#追踪配置与兼容性)。各私有服务已接入运行时和 gRPC span，backend 已接入公网根 span；业务 RPC 尚未注册。
+At startup, the service creates an observability/tracing Runtime. `rpc.ServerOptions.TracerProvider` / `ClientOptions.TracerProvider` explicitly inject the official otelgrpc StatsHandler. mTLS authenticates the peer service before accepting W3C context. The trace ID is for correlation only. See [observability](https://github.com/Kaivodev/observability#追踪配置与兼容性) for configuration and sampling conventions. The private services use the runtime and gRPC spans. Backend also uses root spans for public requests. Business RPCs are not yet registered.
 
-`queue.Load(service, os.Getenv)` 只在确有任务的属主入口调用：`AIPAY_QUEUE_REDIS_URL` 必填并指向独立持久 Redis，不能沿用可淘汰缓存。加载时按上文 `config` 条目中的生产 TLS 要求校验队列地址。其余后缀默认：`NAME=aipay.<service>`、`CONCURRENCY=10`、`POOL_SIZE=20`、`REDIS_TIMEOUT=3s`、`TASK_TIMEOUT=5m`、`MAX_RETRY=10`、`MAX_PAYLOAD_BYTES=1048576`、`SHUTDOWN_TIMEOUT=15s`。
+Call `queue.Load(service, os.Getenv)` only in a service entry point that owns tasks. `AIPAY_QUEUE_REDIS_URL` must point to a separate persistent Redis instance. An evicting cache cannot serve as the queue. Loading validates the queue URL against the production TLS requirements under `config` above. The other suffixes default to `NAME=aipay.<service>`, `CONCURRENCY=10`, `POOL_SIZE=20`, `REDIS_TIMEOUT=3s`, `TASK_TIMEOUT=5m`, `MAX_RETRY=10`, `MAX_PAYLOAD_BYTES=1048576` and `SHUTDOWN_TIMEOUT=15s`.
 
-显式创建 `queue.NewProducer(ctx, cfg, provider, accessLog)` 和 `queue.NewWorker(ctx, cfg, provider, accessLog, runtimeLog, handler)`；不自动注册任务。producer 固定队列，允许按任务覆盖 timeout/retry/TaskID；Asynq 超时以秒存储，因此配置和覆盖值都必须是正整数秒，避免亚秒值被截成无效超时。可传 `WorkerOptions{RetryDelay: ownerRetryPolicy}`；默认使用 Asynq 指数退避。先启动依赖再运行 worker，`Check(ctx)` 可加入属主 readiness。停止进程时先停止新任务、排空已有执行；正常完成后释放 Redis。到期 `Run` 返回 `ErrShutdownTimeout` 并取消任务，框架清理继续完成后 `Done()` 关闭；不可提前关闭仍被 Asynq 使用的共享 Redis 连接。`Close()` 仅用于清理未运行实例。任务 handler 必须响应 context；强停/崩溃后任务可能由租约恢复而重复执行。
+Create `queue.NewProducer(ctx, cfg, provider, accessLog)` and `queue.NewWorker(ctx, cfg, provider, accessLog, runtimeLog, handler)` explicitly. Tasks require explicit registration. The producer uses a fixed queue and accepts per-task overrides for timeout/retry/TaskID. Asynq stores timeouts in seconds. Configuration and overrides must use positive whole seconds so truncation cannot produce an invalid timeout. Pass `WorkerOptions{RetryDelay: ownerRetryPolicy}` for a custom policy. The default is Asynq exponential backoff. Start dependencies before running the worker. The service can include `Check(ctx)` in readiness checks. At shutdown, stop accepting tasks, drain running tasks and release Redis after they finish. At the deadline, `Run` returns `ErrShutdownTimeout` and cancels tasks. `Done()` closes when framework cleanup finishes. Keep shared Redis connections open while Asynq uses them. Use `Close()` only to clean up an instance that has not run. Task handlers must honor the context. After a forced stop or crash, lease recovery can run a task again.
 
-入队成功只表示受理。业务变更和 `asynqobs.Message` 在属主事务中写 outbox，提交后派发；数据库唯一键保证消费幂等，不能依赖 TaskID/Unique 作为业务事务保证。各私有服务没有模拟支付/认证任务，因此目前不启动业务 worker。
+A successful enqueue means the task was accepted. Record the business change and write `asynqobs.Message` to the outbox in the service's transaction, then dispatch after commit. Use a database unique key for idempotent consumption. TaskID/Unique does not guarantee business transaction idempotency. The private services currently have no simulated payment or authentication tasks and do not start business workers.
 
 ```sh
-# 独立临时原生依赖；开发时可追加 --workspace
+# Use isolated temporary native dependencies. Add --workspace for development if needed.
 python3 script/test-tracing.py --postgres-bin /path/to/postgresql/bin
-# 同时验证 Collector 与 Jaeger 查询；工具二进制由调用者提供
+# Also verify the Collector and query Jaeger. Supply both binaries.
 python3 script/test-tracing.py --collector /path/to/otelcol-contrib --jaeger /path/to/jaeger
 ```
 
-集成测试使用专属临时 schema/队列与仅测试可见的 RPC，覆盖 HTTP → mTLS RPC → PostgreSQL outbox → Asynq 重试 → 下游 RPC/HTTP，校验 trace/span 父子关系、资源、日志及数据库幂等；另测 panic、超时、SkipRetry/RevokeTask、未知任务、实例重建、独立 OS 进程重启和正常/强制排空。测试重启会发送 SIGTERM 并等待退出；不等同于 SIGKILL/断电及租约恢复验证，也不代表真实业务 outbox 或生产部署已经实现。
+Integration tests use dedicated temporary schemas and queues and test-only RPCs. They follow HTTP → mTLS RPC → PostgreSQL outbox → Asynq retry → downstream RPC/HTTP and check trace and span parentage, resources, logs and database idempotency. They also test panics, timeouts, SkipRetry/RevokeTask, unknown tasks, instance recreation, separate OS process restarts and graceful and forced draining. Restart tests send SIGTERM and wait for exit. They do not cover SIGKILL, power loss or lease recovery, or establish that a real business outbox or production deployment is in place.
 
-## 指标
+## Metrics
 
-组装根将同一个 OTel `metric.MeterProvider` 显式传给各组件。传入 nil 时不产生指标，采样器也不会执行数据库查询。服务负责创建和关闭 provider。本版使用 observability v0.3.0，`config.Config` 的指标环境变量接入留待下一步。
+The composition root passes the same OTel `metric.MeterProvider` explicitly to each component. With nil, components emit no metrics and the sampler makes no database queries. The service creates and shuts down the provider. This version uses observability v0.3.0. Metrics environment variables are not yet wired into `config.Config`.
 
-| 接入点 | OTel 仪表名 | 属性 |
+| Instrumentation point | OTel instrument | Attributes |
 | --- | --- | --- |
-| `rpc.ServerOptions.MeterProvider` | `kaivo.service.ready` | 无 |
-| 注册的就绪检查 | `kaivo.service.dependency.ready` | `dependency` |
-| 一元服务端、流结束 | `kaivo.rpc.server.duration`、`kaivo.rpc.server.streams` | `rpc_service`、`rpc_method`、`grpc_code` |
-| 正在处理的 RPC | `kaivo.rpc.server.active` | `rpc_service` |
-| 服务端授权拦截器，含缺省拒绝 | `kaivo.authz.denied` | `rpc_service`、`rpc_method`、`peer_service`、`reason` |
-| `rpc.ClientOptions.MeterProvider` | `kaivo.rpc.client.duration` | `rpc_service`、`rpc_method`、`grpc_code` |
-| `postgres.ObservePool(mp, "primary", pool)` | `kaivo.db.pool.connections` | `pool`、`state` |
-| 同一池的 `Stat()` | `kaivo.db.pool.max_connections`、`kaivo.db.pool.acquires`、`kaivo.db.pool.empty_acquires`、`kaivo.db.pool.empty_acquire.wait`、`kaivo.db.pool.canceled_acquires` | `pool` |
-| `queue.ProducerOptions`、`queue.WorkerOptions` 的 `MeterProvider` 和 `TaskTypes` | `kaivo.queue.enqueued`、`kaivo.queue.task.duration` | `queue`、`task_type`、`result` |
-| Worker 自带的 Inspector | `kaivo.queue.tasks`、`kaivo.queue.latency` | 前者为 `queue`、`state`，后者为 `queue` |
+| `rpc.ServerOptions.MeterProvider` | `kaivo.service.ready` | None |
+| Registered readiness check | `kaivo.service.dependency.ready` | `dependency` |
+| Unary server calls and stream completion | `kaivo.rpc.server.duration`, `kaivo.rpc.server.streams` | `rpc_service`, `rpc_method`, `grpc_code` |
+| In-flight RPCs | `kaivo.rpc.server.active` | `rpc_service` |
+| Server authorization interceptor, including default denials | `kaivo.authz.denied` | `rpc_service`, `rpc_method`, `peer_service`, `reason` |
+| `rpc.ClientOptions.MeterProvider` | `kaivo.rpc.client.duration` | `rpc_service`, `rpc_method`, `grpc_code` |
+| `postgres.ObservePool(mp, "primary", pool)` | `kaivo.db.pool.connections` | `pool`, `state` |
+| `Stat()` on the same pool | `kaivo.db.pool.max_connections`, `kaivo.db.pool.acquires`, `kaivo.db.pool.empty_acquires`, `kaivo.db.pool.empty_acquire.wait`, `kaivo.db.pool.canceled_acquires` | `pool` |
+| `MeterProvider` and `TaskTypes` in `queue.ProducerOptions` and `queue.WorkerOptions` | `kaivo.queue.enqueued`, `kaivo.queue.task.duration` | `queue`, `task_type`, `result` |
+| The worker's Inspector | `kaivo.queue.tasks`, `kaivo.queue.latency` | `queue` and `state` for the first instrument, `queue` for the second |
 | `puller.ObserveLag(mp)` | `kaivo.eventstream.lag.events` | `stream` |
-| `eventstream.RegisterReceiverSamples(s, db, tables, stream)` | `kaivo.eventstream.stopped`、`kaivo.eventstream.inbox.pending`、`kaivo.eventstream.inbox.oldest_pending` | `stream` |
-| `eventstream.RegisterOutboxSamples(s, db, outbox)` | `kaivo.outbox.pending`、`kaivo.outbox.oldest_pending` | `outbox` |
+| `eventstream.RegisterReceiverSamples(s, db, tables, stream)` | `kaivo.eventstream.stopped`, `kaivo.eventstream.inbox.pending`, `kaivo.eventstream.inbox.oldest_pending` | `stream` |
+| `eventstream.RegisterOutboxSamples(s, db, outbox)` | `kaivo.outbox.pending`, `kaivo.outbox.oldest_pending` | `outbox` |
 | `telemetry.NewSampler(mp, telemetry.Options{Log: runtimeLog})` | `kaivo.metrics.sample.failures` | `sampler` |
 
-RPC 耗时取秒，状态码使用 gRPC 的名称。健康服务从 RPC 与授权指标中排除。服务端按注册表限定方法，客户端按完整方法路径的格式校验。无法识别时两个方法标签均为 `other`。流计数使用注册描述符，grpc-go 直接拒绝的未知方法计入 `other/other` 耗时。任务类型取属主登记的固定值，其余归入 `other`。连接池名使用最多 32 字符的小写标识符，以字母开头。
+RPC durations are in seconds. Status codes use gRPC names. RPC and authorization metrics exclude the health service. The server limits method labels to registered methods. The client validates the full method path format. Unrecognized methods use `other` for both method labels. Stream counts use registered descriptors. Unknown methods that grpc-go rejects directly count toward `other/other` duration. Task types use fixed values registered by the service. Other types use `other`. Pool names are lowercase identifiers of at most 32 characters and must start with a letter.
 
-每进程创建一个采样器，先登记各流、outbox 和业务仪表，再随服务生命周期启动 `go s.Run(ctx)`。业务使用 `RegisterInt64` 或 `RegisterSeconds`，返回 `[]telemetry.Point[int64]` 或 `[]telemetry.Point[float64]`。采样器名、属性键和点分仪表名的每段均匹配 `[a-z][a-z0-9_]*`。每个点提供全部已登记的属性键，属性值只用固定枚举或部署配置。查询使用传入的 context。默认立即采样，此后每 30 秒一次，每次最多 5 秒，可通过 `Options.Interval` 和 `Timeout` 调整。导出只读缓存，查询失败会撤下该项旧值并计数。
+Create one sampler per process. Register each stream, outbox and business instrument before starting `go s.Run(ctx)` with the service. Register business metrics with `RegisterInt64` or `RegisterSeconds`, returning `[]telemetry.Point[int64]` or `[]telemetry.Point[float64]` respectively. Sampler names, attribute keys and each segment of a dot-separated instrument name must match `[a-z][a-z0-9_]*`. Each point supplies all registered attribute keys. Use only fixed enumerations or deployment settings for values. Queries use the supplied context. By default, sampling starts immediately and repeats every 30 seconds with a 5-second timeout. Adjust these with `Options.Interval` and `Timeout`. Exports read the cache. A failed query removes its stale value and increments the failure count.
 
-每个活跃的流和 outbox 只登记一次。在已有的流头检查计划里调用 `CheckHead`，首次成功后才有 lag 值。关闭连接池、替换 puller 前，调用 `ObservePool`、`ObserveLag` 返回的注销函数。停止采样器后再关闭它使用的数据库。
+Register each active stream and outbox once. Call `CheckHead` as part of the existing stream head check schedule. Lag becomes available after the first successful check. Before closing a pool or replacing a puller, call the unregister function returned by `ObservePool` or `ObserveLag`, respectively. Stop the sampler before closing its database.
 
 ## v0.14.0
 
 - Added the optional `telegram_bot` assertion claim and owner helpers for distinguishing the merchant and upstream bots.
 
-## v0.8.0（待发布）
+## v0.8.0 (unreleased)
 
-- 新增明文 gRPC、ServiceAccount 投射令牌离线验签、JWKS 热加载以及同端口匿名健康探针。本机栈可选择本地签发方验证这条身份路径。
-- `rpc.NewServer` 和 `rpc.Connect` 的传输参数由 `*mtls.Material` 改为 `rpc.Transport`。已有直接传入 `material` 的调用保持源码兼容，默认仍使用 mTLS。
+- Added plaintext gRPC, offline signature verification for projected ServiceAccount tokens, JWKS hot reload and anonymous health probes on the same port. The native stack can use a local issuer to test this authentication path.
+- The transport parameter for `rpc.NewServer` and `rpc.Connect` changed from `*mtls.Material` to `rpc.Transport`. Existing calls that pass `material` directly remain source-compatible. mTLS is still the default.
 
 ## v0.7.0
 
-- 合入 v0.6.0 的 command digest 能力，包括可选的 `CommandSHA256`、`SessionID` 和 `WebEntry` 声明及其格式校验。
-- 新增可选的 gRPC、连接池、Asynq、签名事件流指标和业务采样器，以及本机遥测和日志开关。现有构造调用可继续使用，授权、就绪和排空语义兼容。原有 otelgrpc 追踪显式使用空的指标 provider。
+- Incorporated command digest support from v0.6.0, including the optional `CommandSHA256`, `SessionID` and `WebEntry` claims and their format checks.
+- Added optional metrics for gRPC, connection pools, Asynq and signed event streams, a business metrics sampler, and native telemetry and logging switches. Existing constructor calls, authorization, readiness and draining behavior remain compatible. Existing otelgrpc tracing explicitly uses a no-op metrics provider.
 
-## 名称与兼容性
+## Naming and compatibility
 
-项目品牌统一为 **Kaivo**，GitHub 组织为 **Kaivodev**。Go module 已迁到 `github.com/Kaivodev/servicekit`，`GOPRIVATE` 使用同样大小写的 `github.com/Kaivodev/*`；协议/签名标识及现有配置键暂时保留原值，属于兼容接口；改名不修改历史账本或协议语义。范围与迁移规则见[命名约定](https://github.com/Kaivodev/docs/blob/main/design/naming.md)。
+The project name is **Kaivo** and the GitHub organization is **Kaivodev**. The Go module moved to `github.com/Kaivodev/servicekit`. Set `GOPRIVATE` to `github.com/Kaivodev/*` with the same capitalization. Protocol and signature identifiers and existing configuration keys retain their values for compatibility. The rename preserves ledger history and protocol semantics. See the [naming conventions](https://github.com/Kaivodev/docs/blob/main/design/naming.md) for scope and migration rules.

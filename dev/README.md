@@ -1,10 +1,10 @@
-# 阶段 2 本地联调栈
+# Phase 2 local integration stack
 
-两个入口共用业务配置生成器。源码按同级目录布局。运行命令均从 servicekit 根目录开始。 Both native transports and Compose run the Rust trade and verification gateways. Preparing and verifying their TOML requires Python 3.11 or later. 开发 HTTPS 收银入口把浏览器请求转给 upstream-sim。验收依赖和目前阻塞资金闭环的具体环节见[演示清单](demo.md)。
+Both entry points use the same service configuration generator. Check out the source repositories as sibling directories. Run all commands from the servicekit root. Both native transports and Compose run the Rust trade and verification gateways. Preparing and verifying their TOML requires Python 3.11 or later. The development HTTPS cashier forwards browser requests to upstream-sim. See the [demo checklist](demo.md) for validation dependencies and the steps still blocking the end-to-end funds flow.
 
-## 本机进程
+## Native processes
 
-需要 Python 3.9+、Go 1.27、OpenSSL、psql、一个专用 PostgreSQL 18 开发实例和一个缓存 Redis。Go 模块及校验材料须已可用。将管理员连接和缓存连接放在当前终端的环境变量 `AIPAY_DEV_POSTGRES_ADMIN_URL`、`AIPAY_DEV_REDIS_URL`，使用实际的 postgres[ql]:// 和 redis[s]:// URL。数据库 URL 支持主机、端口、百分号编码的用户名/密码、库名以及 sslmode、sslrootcert、connect_timeout、application_name。建议用私有环境文件或交互式秘密输入提供带密码的值。
+You need Python 3.9+, Go 1.27, OpenSSL, psql, a dedicated PostgreSQL 18 development instance and a Redis cache. Go modules and verification material must already be available. In the current shell, set `AIPAY_DEV_POSTGRES_ADMIN_URL` and `AIPAY_DEV_REDIS_URL` to the actual postgres[ql]:// and redis[s]:// URLs for the admin connection and cache. The database URL supports a host, port, percent-encoded username/password, database name, sslmode, sslrootcert, connect_timeout and application_name. Use a private environment file or interactive secret input for values containing passwords.
 
 ```sh
 python3 dev/native/stack.py prepare
@@ -17,26 +17,26 @@ python3 dev/native/stack.py status
 python3 dev/native/stack.py down
 ```
 
-- `prepare` 独占创建 `../.local/dev/native/`，检查证书、公钥、签名器和权限，再建六个业务库、两个网关库及独立的 `collection_dev` 开发库。已有目录会拒绝覆盖。只生成配置可用 `prepare --files-only`，之后用相同管理员连接执行 `provision`。数据库步骤失败时保留生成材料，用 `provision` 重试。角色带本栈标记，遇到同名旧角色或他栈库会拒绝接管。管理员 URL 不持久化。
-- 数据库名为 `aipay_<服务>`，迁移角色为服务名。IAM、ledger、payment、reconciliation 以迁移脚本授权的 `<服务>_app` 非 owner 身份运行。backend、settlement 使用各自独立的开发角色。notifier 使用 payment 的二进制和自己的 mTLS 身份，upstream-sim 使用内存存储；两者都没有数据库或迁移。
-- 缓存 Redis 的 DB 0–5 依次分配给 backend、IAM、ledger、settlement、reconciliation、payment，传入 URL 的 DB 部分由栈替换。队列有独立实例，IAM 和 payment 分别用 DB 1、5。提供 `AIPAY_DEV_QUEUE_REDIS_URL` 会使用已有的持久化、noeviction 队列实例；仅有缓存 URL 时，栈用本机 `redis-server` 和 `redis-cli` 在 127.0.0.1:6389 管理第二个实例，启用 AOF 并将队列数据保存在状态目录。
-- `build` 构建 Go 服务、开发工具和同级 `upstream-gateway` 的 release 二进制。网关需要 Cargo、Rust 1.99.1 和 wasm-tools 1.263.0。Go 默认使用各模块固定版本。protobuf v0.18.0 发布前用 `build --workspace`，属主使用工作区根的 go.work，开发工具使用只含 dev/tools、servicekit、protobuf、observability 的临时 go.work。可用 `--bin-dir <目录>` 单独构建。
-- `upstream-gateway-trade` 在 9107 只接受 payment，`upstream-gateway-verification` 在 9108 只接受 reconciliation。两个实例分别拥有 `aipay_upstream_gateway_trade`、`aipay_upstream_gateway_verification` 数据库及同名 owner。网关当前通过私有连接访问开发 PostgreSQL，使用 `sslmode=disable`。 Each gateway reads its KEK and authentication settings from `inputs/<instance>/gateway.toml` and its DSN from `env/<instance>.env`. 网关启动时迁移，TCP 监听就绪后才启动属主。围栏退出可在各自的 `logs/<实例>/process.log` 查看，排除原因后再次执行 `up`。
-- 监听地址均为 127.0.0.1。IAM、ledger、settlement、reconciliation、payment、notifier 的 gRPC 端口分别为 9101、9102、9103、9104、9105、9115。backend 公网、平台与卖方监听分别为 8080、8081、8082。模拟上游 API 为 9080，浏览器收银链接用 HTTPS 9443，客户端仅需信任本栈的 `certs/ca.crt`。upstream-sim 重启后原模拟订单与收银链接失效。
-- `up` 逐个等待服务就绪；gRPC 使用属主 CLI（含 `notifier healthcheck`），backend 使用 `/health/ready`，upstream-sim 使用 `/healthz`，收银入口通过 HTTPS 转发该探针。失败时仅回收本次成功启动的进程。日志在 `logs/<service>/`，子 PID 在 `run/<service>.pid`。停机指令通过私有 Unix socket 交给持有子进程句柄的父进程。外部 PostgreSQL、缓存与自备队列不会收到停止指令。`status` 在有服务未就绪时返回非零。
-- 私有 env、7 天证书、持久化 ES256 签名密钥与公钥、EPay 平台 RSA、密封密钥、上游凭据分别存于 `env/`、`certs/`、`inputs/`、`handoff/`。目录 0700、文件 0600。保留整组状态以继续开发；证书过期应协调重签和重启。原有签名链、密封数据仍依赖原业务密钥。不要打印 env、私钥、数据库 URL、整个 Compose 配置或模拟器凭据接口的响应。
+- `prepare` creates `../.local/dev/native/` exclusively. It checks certificates, public keys, signers and permissions before creating six service databases, two gateway databases and a separate `collection_dev` development database. It refuses to overwrite an existing directory. To generate configuration only, use `prepare --files-only`, then run `provision` with the same admin connection. If a database step fails, the generated material is retained. Retry with `provision`. Roles carry a stack marker. Provisioning refuses to take over existing roles with the same name or databases belonging to another stack. The admin URL is never persisted.
+- Database names follow `aipay_<service>` and the migration role is the service name. IAM, ledger, payment and reconciliation run as non-owner `<service>_app` roles with privileges granted by migrations. Backend and settlement each use a separate development role. Notifier uses the payment binary with its own mTLS identity. upstream-sim uses in-memory storage. Neither has a database or migrations.
+- The stack replaces the DB in the supplied cache URL and assigns Redis DBs 0–5 to backend, IAM, ledger, settlement, reconciliation and payment, respectively. Queues use a separate instance, with IAM on DB 1 and payment on DB 5. Set `AIPAY_DEV_QUEUE_REDIS_URL` to use an existing persistent queue instance configured with noeviction. If only the cache URL is set, the stack uses local `redis-server` and `redis-cli` binaries to manage a second instance on 127.0.0.1:6389 with AOF enabled and queue data in the state directory.
+- `build` builds the Go services, development tools and the release binary from the sibling `upstream-gateway` repository. The gateway requires Cargo, Rust 1.99.1 and wasm-tools 1.263.0. Go uses each module's pinned versions by default. Before protobuf v0.18.0 is released, use `build --workspace`. The service owners use go.work at the workspace root. Development tools use a temporary go.work containing only dev/tools, servicekit, protobuf and observability. Use `--bin-dir <directory>` for a separate build.
+- `upstream-gateway-trade` accepts only payment on 9107. `upstream-gateway-verification` accepts only reconciliation on 9108. Their databases are `aipay_upstream_gateway_trade` and `aipay_upstream_gateway_verification`, each with an owner of the same name. The gateways currently access development PostgreSQL over a private connection with `sslmode=disable`. Each gateway reads its KEK and authentication settings from `inputs/<instance>/gateway.toml` and its DSN from `env/<instance>.env`. The gateways run migrations at startup. The stack starts payment and reconciliation only after the TCP listeners are ready. If a gateway exits due to fencing, check its `logs/<instance>/process.log`, resolve the cause and run `up` again.
+- All listeners bind to 127.0.0.1. The gRPC ports for IAM, ledger, settlement, reconciliation, payment and notifier are 9101, 9102, 9103, 9104, 9105 and 9115, respectively. The backend public, platform and seller listeners use 8080, 8081 and 8082. The simulated upstream API uses 9080. Browser cashier links use HTTPS on 9443. Clients need only trust this stack's `certs/ca.crt`. Restarting upstream-sim invalidates its existing simulated orders and cashier links.
+- `up` waits for each service to become ready. It uses the owning service's CLI for gRPC (including `notifier healthcheck`), `/health/ready` for backend and `/healthz` for upstream-sim. The cashier forwards the latter probe over HTTPS. On failure, it cleans up only the processes it started successfully during that run. Logs are in `logs/<service>/` and child PIDs in `run/<service>.pid`. A private Unix socket delivers shutdown requests to the parent that holds the child process handles. External PostgreSQL, the cache and externally supplied queue instances receive no stop requests. `status` returns a nonzero exit code if a service is unready.
+- Private environment files, 7-day certificates, persistent ES256 signing keys and public keys, EPay platform RSA material, sealing keys and upstream credentials are stored under `env/`, `certs/`, `inputs/` and `handoff/`. Directories use mode 0700 and files use 0600. Keep the full state together to continue development. Coordinate certificate reissuance and restart when certificates expire. Existing signature chains and sealed data still depend on the original business keys. Never print env files, private keys, database URLs, the full Compose configuration or responses from the simulator credentials endpoint.
 - `AIPAY_DEV_CERT_DAYS` (1–30) sets the lifetime of the certificates `prepare` issues; unset or empty keeps the 7-day default. Long-running demo stacks use 30.
-- `prepare` 会生成首份行情。随后先运行一次 `refresh-market`，再生成预存数据集或发布任何资金事件。每次刷新使用刚结束的 UTC 分钟，生成 payment 的十分钟报价、reconciliation 的双来源行情和一小时覆盖事实。payment 每次报价重读文件，reconciliation 检测到行情文件变化后自动重新载入，不需要重启。演示中报价或覆盖即将过期时可再次刷新。
-- ledger 启动时从 `AIPAY_LEDGER_DEV_USD_RATES_FILE` 载入 `inputs/ledger/usd-rates.json`，默认每 30 秒重读。文件是 JSON 数组，每个行情分钟追加一条 USDT/USD 观测，`observed_at` 取该分钟的 UTC 起点，`dev-a` 和 `dev-b` 分别报价 `1.0000` 和 `0.9999`。同一分钟重复刷新沿用原记录。追加后超过 64 KiB 时会报错并保留原文件，可归档已登记的旧观测后再刷新。
-- 商户通知若要实际投递，在 prepare 前提供 `AIPAY_NOTIFIER_EGRESS_PROXY` 和 `AIPAY_NOTIFIER_ALLOWED_HOSTS`，并提供匹配商户地址的回执端。原生演示使用本地 CONNECT 代理 3128 和精确主机 localhost。开发 bot 已配置本地测试 token 和 webhook secret，Bot API 测试端预留 9081。本机驱动提供这两个测试端，浏览器 Cookie 处理方式见下文。
+- `prepare` generates the first market data. Run `refresh-market` once before generating the deposit dataset or publishing any funds events. Each refresh uses the last completed UTC minute to generate a ten-minute quote for payment, two-source market data for reconciliation and one hour of coverage facts. Payment rereads the file for each quote. Reconciliation reloads changed market data files automatically. Refresh again during the demo when quotes or coverage are close to expiry.
+- At startup, ledger loads `inputs/ledger/usd-rates.json` from `AIPAY_LEDGER_DEV_USD_RATES_FILE` and rereads it every 30 seconds by default. The file is a JSON array with one USDT/USD observation appended per market minute. `observed_at` is the start of that minute in UTC. `dev-a` quotes `1.0000` and `dev-b` quotes `0.9999`. Refreshing the same minute reuses the original record. If the append would exceed 64 KiB, the refresh reports an error and preserves the file. Archive older registered observations before retrying.
+- To deliver merchant notifications, supply `AIPAY_NOTIFIER_EGRESS_PROXY` and `AIPAY_NOTIFIER_ALLOWED_HOSTS` before prepare and provide a receiving endpoint that matches the merchant address. The native demo uses a local CONNECT proxy on 3128 and the exact hostname localhost. The development bot has a local test token and webhook secret. Port 9081 is reserved for the test Bot API. The native driver provides both test endpoints. Browser Cookie handling is described below.
 
-### 本机域名池（A154）
+### Native domain pool (A154)
 
-默认仍用 A153 单域名收银台 `https://pay.aipay.test`。新本机栈用 `python3 -B dev/native/stack.py prepare --domain-pool` 开启池模式。已准备的本机栈可在停机时用 `demo-config --domain-pool` 升级。升级沿用已有凭据、审批人软件密钥和池文件。
+The default is still the A153 single-domain cashier at `https://pay.aipay.test`. Enable pool mode for a new native stack with `python3 -B dev/native/stack.py prepare --domain-pool`. Upgrade a prepared native stack with `demo-config --domain-pool` while stopped. The upgrade reuses existing credentials, approvers' software keys and pool files.
 
-准备阶段生成 `inputs/backend/domain-pool.json`，环境为 `local`，唯一的 `main` 边缘地址为 `127.0.0.1`。默认接口和收银台分别为 `api.aipay.test`、`pay.aipay.test`，初始权重均为 100。备用主机为 `api2.aipay.test`、`pay2.aipay.test`。backend 清空固定收银台 Origin，采用管理端 WebAuthn RP ID 与 Origin。此模式忽略单域名配置项 `AIPAY_DEV_CASHIER_ORIGIN`。驱动保留实际链接的 Host，直连 backend 公网监听 `127.0.0.1:8080`。`9080` 是 upstream-sim 的端口。开发探测也直连 backend，机器无需配置 DNS。
+Preparation generates `inputs/backend/domain-pool.json` for the `local` environment with a single `main` edge address of `127.0.0.1`. The default API and cashier hosts are `api.aipay.test` and `pay.aipay.test`, each with an initial weight of 100. The alternate hosts are `api2.aipay.test` and `pay2.aipay.test`. Backend clears the fixed cashier Origin and uses the admin WebAuthn RP ID and Origin. This mode ignores the single-domain setting `AIPAY_DEV_CASHIER_ORIGIN`. The driver keeps the actual link's Host and connects directly to the backend public listener at `127.0.0.1:8080`. Port `9080` belongs to upstream-sim. Development probes also connect directly to backend, so local DNS configuration is unnecessary.
 
-验收需要包含 backend 迁移 000007 的版本（`wip/a154-backend` 合入后的版本）、IAM 迁移 000023、对应的 12 条 IAM 路由，以及已开通的 EPay 模拟通道。按本页步骤构建、迁移并启动独立的验收栈，保持 `demo serve` 运行。新栈执行完整 `demo setup`。已完成 setup 的栈补跑 `demo setup registry`。池模式会用 backend 属主连接登记原有两名审批人。运行 `python3 -B dev/native/stack.py demo run domain-pool`。八项判据与恢复行为见[域名池验收表](demo.md#本机域名池验收)。
+Validation requires a backend version containing migration 000007 (after `wip/a154-backend` was merged), IAM migration 000023, the corresponding 12 IAM routes and a provisioned EPay simulator channel. Follow this page to build, migrate and start a separate validation stack. Keep `demo serve` running. Run the full `demo setup` on a new stack. If setup is already complete, run `demo setup registry`. Pool mode uses the backend owner connection to register the two existing approvers. Run `python3 -B dev/native/stack.py demo run domain-pool`. See the [domain pool acceptance table](demo.md#native-domain-pool-validation) for the eight checks and how the driver restores state.
 
 ### Portal origins and partner invitations
 
@@ -52,13 +52,13 @@ Use `stack.py demo invite seller EMAIL` for seller portal access. The setup sell
 
 Both commands print the path to `STATE/demo/invitations/<invitation id>.json`. The directory has mode `0700` and each file has mode `0600`. Give the invitee the token privately. They accept the invitation at the origin recorded in the file and enroll their authenticator there. Sellers use TOTP and platform staff use WebAuthn.
 
-### 从 UG-4 之前的栈升级
+### Upgrading a stack from before UG-4
 
-先停栈，备份数据库、队列与整份私有状态目录，再把旧状态目录移出 prepare 的目标路径。devcert 每次都会重签整套身份，新栈要配套使用新数据库、缓存、队列和演示断点。本机使用空的专用 PostgreSQL 实例重新 `prepare`、`build --workspace`、`migrate`。Compose 重新 `prepare`，用新的 Compose 项目名（例如在每条命令加 `-p aipay-ug4`）创建空卷。`--add-missing-credentials` 只维护历史五服务栈，`demo-config` 只用于已具备相应身份和数据库的栈。
+Stop the stack, back up the databases, queue and entire private state directory, then move the old state directory out of the prepare target path. devcert reissues all identities each time. Pair the new stack with new databases, cache, queue and demo checkpoints. For a native stack, run `prepare`, `build --workspace` and `migrate` against an empty dedicated PostgreSQL instance. For Compose, rerun `prepare` and use a new Compose project name to create empty volumes (for example, add `-p aipay-ug4` to every command). `--add-missing-credentials` maintains only the older five-service stack. `demo-config` is only for stacks that already have the required identities and databases.
 
-### 已有栈升级到 UG-7
+### Upgrading an existing stack to UG-7
 
-A native gateway stack with form-md5 already configured can reuse its database, seller and `demo/state.json` during an in-place upgrade. 从目标栈所在工作区的 servicekit 根目录执行，确认该目录含本轮驱动和控制器，同级 upstream-sim 源码已支持 `query_addtime_backdate_seconds`。保持独立终端的 `stack.py demo serve` 运行。
+A native gateway stack with form-md5 already configured can reuse its database, seller and `demo/state.json` during an in-place upgrade. Run the commands from the servicekit root in the target stack's workspace. Check that it contains the driver and controller for this round and that the sibling upstream-sim source supports `query_addtime_backdate_seconds`. Keep `stack.py demo serve` running in a separate terminal.
 
 ```sh
 stack() { python3 -B dev/native/stack.py "$@"; }
@@ -73,15 +73,15 @@ stack demo run seller-offline
 stack demo run cancel
 ```
 
-`epay-on` 在停机时补齐模拟器账户和私有 handoff，更新回调路径与核验插件映射，并执行离线校验。凭据字段名取自插件 manifest 的 `secrets` 键名。EPay 交易和核验两侧按 A136 ③ 分别密封同一个商户 KEY，均从 `handoff/epay.json` 的唯一字段 `merchant_key` 读取。升级旧文件时复用模拟器原 KEY 并保留权限，重复执行会跳过已符合要求的文件。 Run `epay-on` on a stopped native stack using either transport. Docker manages Compose containers separately.
+On a stopped stack, `epay-on` adds missing simulator accounts and private handoff material, updates callback paths and verification plugin mappings, and validates them offline. Credential field names come from the keys in the plugin manifest's `secrets` object. Under A136 ③, the EPay trade and verification instances each seal the same merchant KEY, read from the sole `merchant_key` field in `handoff/epay.json`. When upgrading an older file, it reuses the simulator's original KEY and preserves permissions. Reruns skip files that already meet the requirements. Run `epay-on` on a stopped native stack using either transport. Docker manages Compose containers separately.
 
-`build --workspace` 同时更新 kaivo-demo 与模拟器。控制器从同级 upstream-sim 复制 go.mod 和 go.sum 到临时目录，以 `GOWORK=off go build -mod=mod -modfile …` 构建 `./cmd/upstream-sim` 到原栈的 `bin/upstream-sim`。若 `stack coverage status` 显示 attestation，放币和取消都需要有效证明，可在上述 `down` 与 `up` 之间执行 `stack coverage file`。
+`build --workspace` updates both kaivo-demo and the simulator. The controller copies go.mod and go.sum from the sibling upstream-sim repository into a temporary directory. It builds `./cmd/upstream-sim` with `GOWORK=off go build -mod=mod -modfile …` and writes it to the existing stack's `bin/upstream-sim`. If `stack coverage status` shows attestation, release and cancellation both require a valid attestation. You can run `stack coverage file` between `down` and `up` above.
 
-`packages` 制作四个包，`channels` 复用已完成的 md5 步骤，先将旧通道上限双批收窄到 100 分，再开通 EPay。若 EPay 已绑定旧凭据，驱动会重新密封，在支付插件绑定前核对交易凭据的引用和摘要。任一不符时，按通道当前版本双批更新，并保留启用状态。seller-offline 要求 EPay 下线期间拒绝 2.00 元新单，只调优先级仍会让该单落到 form-md5。
+`packages` builds four packages. `channels` reuses completed md5 steps, obtains two approvals to lower the old channel's upper limit to 100 minor units, then provisions EPay. If EPay is bound to old credentials, the driver reseals them and checks the trade credential reference and digest before `支付插件绑定` (payment plugin binding). If either differs, it obtains two approvals to update the current channel version and preserves its enabled state. seller-offline requires new 2.00 CNY orders to be rejected while EPay is offline. Changing only the priority would still let form-md5 accept them.
 
-### EPay 测试上游联调
+### EPay test upstream integration
 
-用于在网关模式验证一笔 1.11 元真实收款、主动查单和独立放币。先完成常规 `demo setup`，由运营者提供权限为 `0600` 的凭据文件，内含 `EPAY_TEST_BASE_URL`、`EPAY_TEST_PID` 和 `EPAY_TEST_KEY`。两个已发布 EPay 包的 manifest 都须允许该主机。测试上游须显式开通。
+Use gateway mode to verify a real 1.11 CNY payment, active order query and independent release. Complete the regular `demo setup` first. The operator supplies a credentials file with mode `0600` containing `EPAY_TEST_BASE_URL`, `EPAY_TEST_PID` and `EPAY_TEST_KEY`. The manifests of both released EPay packages must allow that host. Explicitly provision the test upstream.
 
 ```sh
 export KAIVO_DEMO_EPAY_LIVE_FILE=/path/to/private/epay-test.env
@@ -89,26 +89,26 @@ python3 -B dev/native/stack.py demo setup epay-live
 python3 -B dev/native/stack.py demo run epay-live
 ```
 
-| 场景 | 选路与付款 | 状态 |
+| Scenario | Routing and payment | Status |
 |---|---|---|
 | `epay-live` | The live channel accepts 111 minor units at priority 0. After checking the bound account, the driver prints the original upstream instruction for the payer. Reports strip upstream query strings and fragments and record buyer cashier links as `<origin>/c#<redacted>`. | Pending native run |
 
-联调使用已有商户 V1 应用向 `/mapi.php` 下单。V1 应答无需 RSA 签名，可以交付带 `?pid=…&sign=…` 的完整付款链接。backend 的 V2 应答签名不接受字段值中的原始 `&`，已作为 backend 问题另报。
+The integration uses an existing merchant V1 application to create an order at `/mapi.php`. The V1 response requires no RSA signature and can return a complete payment link containing `?pid=…&sign=…`. Backend's V2 response signing rejects raw `&` in field values. This has been reported separately as a backend issue.
 
-真实上游的回调到不了本机。payment 对未付订单的主动查单间隔最长 10 分钟，付款后可能还要等约 10 分钟才能确认。驱动每 15 秒检查一次本机账本，`AIPAY_DEMO_EPAY_LIVE_WAIT` 默认 `30m`。超时后可重跑原命令继续等待同一笔订单。
+Callbacks from the real upstream cannot reach the native stack. Payment polls unpaid orders at intervals of up to 10 minutes, so confirmation can take about 10 minutes after payment. The driver checks the local ledger every 15 seconds. `AIPAY_DEMO_EPAY_LIVE_WAIT` defaults to `30m`. After a timeout, rerun the original command to keep waiting for the same order.
 
-放币并记录网关证据后，驱动自动停用测试通道。付款失败或中途放弃时，可单独执行 `python3 -B dev/native/stack.py demo setup epay-live-off` 停止新派单。可以重复执行，已停用时会跳过。停用不关单、不退款。凭据仍留在本机交易网关和核验网关的数据库中，随本机栈删除。
+After release and collection of gateway evidence, the driver automatically disables the test channel. If payment fails or the run is abandoned, use `python3 -B dev/native/stack.py demo setup epay-live-off` to stop new assignments. The command can be repeated and skips an already disabled channel. Disabling the channel neither closes orders nor issues refunds. Credentials stay in the native trade and verification gateway databases until the native stack is deleted.
 
-### 从零重建本机栈
+### Rebuilding the native stack from scratch
 
-在途订单无法收口（例如上游不可达、结果一直未知）时，可以清库重建。先停栈和 `demo serve`，把 `../.local/dev/native/` 整个改名保留，再用管理员连接对每个 `aipay_*` 库和 `collection_dev` 执行 `pg_dump -Fc` 备份，然后删除这些库以及注释为本栈标记（`kaivo-development-<uuid>`）的角色。`prepare` 会拒绝接管同名的旧角色。之后按本节开头执行 `prepare`、`build --workspace`（二进制未变时也可从备份目录复制）、`migrate`、`refresh-market`，启动 `demo serve` 和 `up`，再执行 `demo setup`。
+If in-flight orders cannot be resolved (for example, the upstream is unreachable and the result stays unknown), you can reset the databases and rebuild. Stop the stack and `demo serve`. Rename the entire `../.local/dev/native/` directory to preserve it. Use the admin connection to back up each `aipay_*` database and `collection_dev` with `pg_dump -Fc`. Then delete those databases and the roles whose comments carry this stack's marker (`kaivo-development-<uuid>`). `prepare` refuses to take over old roles with the same names. Follow the steps at the start of this section to run `prepare`, `build --workspace` (or copy unchanged binaries from the backup directory), `migrate` and `refresh-market`. Start `demo serve` and `up`, then run `demo setup`.
 
-- 缓存 Redis 可能与其他栈共用，重建时不必清空。backend 把 Telegram 更新摘要按 update_id 在缓存中保留 24 小时；驱动在新状态下从当前毫秒时间起编号，不会与旧栈的编号冲突。旧版驱动建的栈若遇到 webhook 业务码 403（`kaivo:telegram:<bot>:update:<id>` 摘要不符），删除 backend 缓存库中 `kaivo:telegram:*` 键即可。
-- 卖方审核资料由 `demo setup seller` 自动写入，见下文运行要点。
+- Other stacks may share the Redis cache. A rebuild does not require flushing it. Backend keeps Telegram update digests keyed by update_id in the cache for 24 hours. With fresh state, the driver starts numbering at the current time in milliseconds to avoid collisions with the old stack. If a stack created by an older driver gets webhook business code 403 (digest mismatch for `kaivo:telegram:<bot>:update:<id>`), delete the `kaivo:telegram:*` keys in the backend cache DB.
+- `demo setup seller` writes seller review data automatically. See the operating notes below.
 
-## 预发开发材料
+## Staging development material
 
-从 servicekit 根目录构建 `kaivo-stagingseed`，再运行 deploy 的引导脚本。生成器从当前 kubectl context 读取四个预发命名空间中的受管对象，只通过 stdout 管道交付材料。对象、键名和挂载方式见 [deploy 的 servicekit 开发材料接口](../../deploy/README.md#servicekit-开发材料接口)。
+Build `kaivo-stagingseed` from the servicekit root, then run the deploy bootstrap script. The generator reads managed objects from four staging namespaces in the current kubectl context. It delivers the material only through a stdout pipe. See the [deploy interface for servicekit development material](../../deploy/README.md#servicekit-开发材料接口) for objects, key names and mounts.
 
 ```bash
 mkdir -p .bin
@@ -117,13 +117,13 @@ export KAIVO_STAGING_SEED="$PWD/.bin/kaivo-stagingseed"
 (cd ../deploy && scripts/staging-bootstrap.sh)
 ```
 
-首次引导逐个应用 9 个 Secret 和 10 个 ConfigMap。sim 域的 `deposit-dataset/chain.json` 起初只有创世块，使 devchain 可在卖方登记前启动。重复引导会复用原私钥、凭据、签名生效时间、卖方审核资料和已初始化的行情。中断后可重跑，生成器从幸存副本补齐共享材料。 Conflicting public registries, EPay keys or query credentials stop generation with a redacted diagnostic on stderr and empty stdout. 已有公钥但对应私钥全部丢失时，需要恢复原私钥。请串行执行引导、行情更新和卖方 setup。
+Initial bootstrap applies 9 Secrets and 10 ConfigMaps individually. In the sim domain, `deposit-dataset/chain.json` initially contains only the genesis block so devchain can start before seller registration. Repeated bootstrap reuses the original private keys, credentials, signing activation times, seller review data and initialized market data. After an interruption, rerun bootstrap to recover shared material from surviving copies. Conflicting public registries, EPay keys or query credentials stop generation with a redacted diagnostic on stderr and empty stdout. If a public key remains but all copies of its private key are lost, restore the original private key. Run bootstrap, market updates and seller setup serially.
 
 The staging seed stores `bot-token` (merchant, ID 10001) and `upstream-bot-token` (upstream, ID 10002) in both `backend-private` and `demo-fixtures-private`. Each token pairs its ID with 32 random bytes encoded as unpadded base64url. Only `backend-private` holds the two webhook secrets, `telegram-webhook-secret` and `telegram-upstream-webhook-secret`. Replaying a merchant-only seed adds the upstream credentials and preserves existing values. Either copy can restore a missing token. Conflicting copies, malformed credentials or a shared webhook secret stop generation.
 
-启用 KMS 时，iam、ledger、reconciliation、payment 和 backend 各自用本服务的 ServiceAccount 在集群内的一次性 Job 中运行 `kaivo-stagingseed kms-export <service>`，其中 payment 导出事件签名公钥，backend 导出门户 Cookie 包裹密钥，iam 可按规格导出 EPay V2 平台公钥，供三个命名空间发布。`KAIVO_KMS_SPEC_FILE` 指向 deploy 提供的规格，`GOOGLE_APPLICATION_CREDENTIALS` 指向该服务的工作负载身份配置。Job 将签名公钥和经解包验证的包裹密钥写到标准输出。每个服务只生成一次，将结果保存为 `exports/<service>.json`，与规格 `keys.json` 一起保存在 deploy 仓库。本机引导时将 `KAIVO_STAGING_KMS_DIR` 指向这个目录即可离线合并。重复引导复用同一份导出。密钥轮换另行处理。
+With KMS enabled, iam, ledger, reconciliation, payment and backend each run `kaivo-stagingseed kms-export <service>` in a one-off cluster Job using their own ServiceAccount. Payment exports its event signing public key. Backend exports the portal Cookie wrapping key. The spec can direct iam to export the EPay V2 platform public key for publication in three namespaces. `KAIVO_KMS_SPEC_FILE` points to the spec supplied by deploy. `GOOGLE_APPLICATION_CREDENTIALS` points to the service's workload identity configuration. The Job writes the signing public keys and wrapped keys verified by unwrapping to stdout. Generate each service's export once. Save it as `exports/<service>.json` with the `keys.json` spec in the deploy repository. Set `KAIVO_STAGING_KMS_DIR` to this directory during local bootstrap to merge the exports offline. Repeated bootstrap uses the same exports. Key rotation is handled separately.
 
-行情使用刚结束的 UTC 分钟，同一分钟按来源去重。以下 Bash 命令只更新三个 ConfigMap 的四个行情键。单独的 field manager 接管这些键，保留同属 `payment-inputs` 的 `seller-reviews.json`。账本历史达到 64 KiB 或行情达到 1 MiB 限制时，先归档已完成分钟再刷新。
+Market data uses the last completed UTC minute and deduplicates each source within a minute. The Bash commands below update only four market data keys across three ConfigMaps. A separate field manager takes ownership of those keys, preserving `seller-reviews.json` in the same `payment-inputs` ConfigMap. If ledger history reaches 64 KiB or market data reaches 1 MiB, archive completed minutes before refreshing.
 
 ```bash
 set -o pipefail
@@ -132,30 +132,30 @@ read -r -a kube <<< "${KUBECTL:-kubectl}"
   "${kube[@]}" apply --server-side --field-manager=kaivo-staging-market --force-conflicts -f -
 ```
 
-`KUBECTL` 可设为 `limactl shell kaivo-k3s sudo k3s kubectl`，生成器按空白拆分。生成器、驱动和引导脚本须指向同一集群。模拟 Bot API、商户接收端及 CONNECT 代理预留在 `demo-fixtures.kaivo-sim.svc.cluster.local` 的 8081、8082、3128 端口。
+`KUBECTL` can be set to `limactl shell kaivo-k3s sudo k3s kubectl`. The generator splits it on whitespace. The generator, driver and bootstrap script must target the same cluster. Ports 8081, 8082 and 3128 on `demo-fixtures.kaivo-sim.svc.cluster.local` are reserved for the mock Bot API, merchant receiver and CONNECT proxy, respectively.
 
-## K8s 担保演示
+## K8s escrow demo
 
-在独占的 development 预发运行。一次 `setup` 完成 IAM 登记、开发审核、预存充值、通道和商户开通。默认样本给卖方充值 1,000 USDT。驱动核对 collection 钱包和卖方门户可用余额均增加 1,000,000,000 微单位，才继续执行后面的阶段。
+Run in a dedicated development staging environment. One `setup` completes IAM registration, development review, deposit funding, and channel and merchant provisioning. The default sample deposits 1,000 USDT for the seller. Before proceeding, the driver checks that both the collection wallet and the seller portal's available balance increased by 1,000,000,000 micro-units.
 
-### 准备环境
+### Preparing the environment
 
-- deploy 需提供包含本版工具的镜像和清单，完成 seed、迁移与部署。业务、账本、核验域沿用各自的 CNPG；sim 域增加 `sim-pg/collection_dev`、devchain 和 devcollection。ledger、reconciliation 要能订阅并验证 `collection.deposits`。后台 SMTP 使用 Mailpit。
+- Deploy must supply images and manifests containing this version of the tools and complete seeding, migrations and deployment. The business, ledger and verification domains keep their own CNPG instances. The sim domain adds `sim-pg/collection_dev`, devchain and devcollection. Ledger and reconciliation must be able to subscribe to and verify `collection.deposits`. Backend SMTP uses Mailpit.
 - Install Python 3 and kubectl. The tools image build context includes the servicekit root module and dev/tools.
-- kubectl 身份需要读取 Deployment、Service、Pod、Secret 和 ConfigMap，创建和删除属主 Pod、读取其日志，使用 pods/portforward，创建或 patch 开发输入 ConfigMap，对行情执行 server-side apply，以及 patch 和 watch 三个预存 Deployment。CNPG 策略允许对应的 `<服务>-admin` Pod；sim 库使用 `collection-admin`。
-- 夹具使用单副本，状态目录挂载 `emptyDir.medium: Memory`。NetworkPolicy 放行 backend 到夹具 8081、notifier 到 3128，控制端口 8088 只监听 Pod 回环。payment、reconciliation 的热更新输入采用目录挂载。
+- The kubectl identity needs permission to read Deployment, Service, Pod, Secret and ConfigMap objects, create and delete owner Pods, read their logs, use pods/portforward, create or patch development input ConfigMaps, apply market data with server-side apply, and patch and watch the three deposit Deployments. CNPG policies allow the corresponding `<service>-admin` Pods. The sim database uses `collection-admin`.
+- Fixtures use one replica and mount their state directory with `emptyDir.medium: Memory`. NetworkPolicy allows backend to reach the fixture on 8081 and notifier on 3128. Control port 8088 listens only on Pod loopback. Payment and reconciliation mount their reloadable inputs as directories.
 
-| 变量 | 默认值与用途 |
+| Variable | Default and purpose |
 |---|---|
-| `AIPAY_DEMO_TARGET` | `k8s` 选择预发；默认运行本机栈 |
-| `KUBECTL` | `kubectl`。支持 Lima 多词命令，参数中有空格时使用包装脚本 |
-| `KAIVO_STAGING_SEED` | 刷新行情时运行的生成器，与引导使用同一版本 |
-| `AIPAY_DEMO_CONFIGMAP_SYNC` | `75s`。输入更新后等待 kubelet 投射的时长，接受如 `90s`、`2m` 的正时长，最大 10 分钟 |
-| `AIPAY_DEMO_NS_BUSINESS`、`AIPAY_DEMO_NS_LEDGER`、`AIPAY_DEMO_NS_RECONCILIATION`、`AIPAY_DEMO_NS_SIM` | 默认依次为 `kaivo-business`、`kaivo-ledger`、`kaivo-reconciliation`、`kaivo-sim`。清单、seed、夹具和驱动使用同一组名称 |
+| `AIPAY_DEMO_TARGET` | `k8s` selects staging. The default runs the native stack. |
+| `KUBECTL` | Defaults to `kubectl`. Supports multiword Lima commands. Use a wrapper script for arguments containing spaces. |
+| `KAIVO_STAGING_SEED` | Generator used to refresh market data. Use the same version as bootstrap. |
+| `AIPAY_DEMO_CONFIGMAP_SYNC` | Defaults to `75s`. Time to wait for kubelet to project updated inputs. Accepts positive durations such as `90s` and `2m`, up to 10 minutes. |
+| `AIPAY_DEMO_NS_BUSINESS`, `AIPAY_DEMO_NS_LEDGER`, `AIPAY_DEMO_NS_RECONCILIATION`, `AIPAY_DEMO_NS_SIM` | Default to `kaivo-business`, `kaivo-ledger`, `kaivo-reconciliation` and `kaivo-sim`, respectively. Manifests, seed, fixtures and driver use the same names. |
 | `AIPAY_DEMO_PORT_BASE` | First of eight consecutive local ports for the portals, Mailpit, fixture control and PostgreSQL. Default 18080. |
 | `AIPAY_DEMO_SIM_PORT` | Local loopback port for simulator control, queries and cashier requests. Default 9080. Use 1–65535 outside the eight-port base range, for example 19080 alongside a native stack. |
 | `KAIVO_DEMO_PLUGIN_PACKAGES` | Optional prebuilt Rust package directory for gateway mode. Each of the four plugin directories contains `manifest.json`, `plugin.wasm` and `fixtures/`. |
-| `AIPAY_DEMO_FIXTURE_DIR` | 容器内夹具状态目录，默认 `/tmp/demo` |
+| `AIPAY_DEMO_FIXTURE_DIR` | Fixture state directory in the container. Defaults to `/tmp/demo`. |
 
 ### Kubernetes gateway overlay
 
@@ -177,9 +177,9 @@ Bootstrap with this version of `kaivo-stagingseed`. The existing `upstream-sim-p
 
 Use an upstream-sim image containing `db63a80` for the seeded EPay account and **`0c27af7` or later** for the full demo. The latter adds per-order `query_addtime_backdate_seconds` for A140 cancellation. Roll out the reseeded simulator and IAM routes before creating orders. The simulator continues advertising cashier links at `http://127.0.0.1:9080`. The driver validates that origin and connects through its selected local port.
 
-### 从空预发运行担保场景
+### Running escrow scenarios on fresh staging
 
-以下 Bash 命令从 servicekit 根目录运行。驱动把登录会话、审批凭据和开户断点保存在私有状态目录中，要求目录属于当前用户且权限为 0700，规则与本机驱动相同。也可以先在该目录上挂载内存盘（tmpfs），使断点不落盘，这是可选做法。Lima 的端口转发须能从宿主机的回环地址访问。
+Run the following Bash commands from the servicekit root. The driver saves login sessions, approval credentials and setup checkpoints in a private state directory. As with the native driver, the current user must own the directory and its mode must be 0700. You can mount a memory filesystem (tmpfs) there first to keep checkpoints off disk. Lima port forwards must be reachable from the host's loopback address.
 
 ```bash
 set -euo pipefail
@@ -187,7 +187,7 @@ umask 077
 export SERVICEKIT="$PWD"
 export STATE="$PWD/../.local/k2-staging"
 mkdir -p -m 700 "$STATE" && chmod 700 "$STATE"
-# 可选：在空目录上挂载内存盘，使断点不落盘（需要 sudo）。
+# Optionally mount a memory filesystem on the empty directory to keep checkpoints off disk (requires sudo).
 #   macOS: sudo mount_tmpfs -s 1g "$STATE" && sudo chown "$(id -u):$(id -g)" "$STATE" && chmod 700 "$STATE"
 #   Linux: sudo mount -t tmpfs -o "size=1G,exec,nodev,nosuid,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$STATE"
 
@@ -219,26 +219,26 @@ done
 
 `demo setup` packages and publishes both plugin pairs. The 2.00 orders in `main`, `cancel`, `dispute`, `seller-offline`, `bot-notices`, `statement` and `archived-work` use EPay. Run each with `demo run SCENARIO`. The 1.00 refund orders use form-md5. The duplicates and ledger process-control scenarios require the native stack.
 
-单独执行 `demo setup seller` 可续跑卖方阶段。驱动把 IAM 登记资料的摘要合入 payment 的开发审核列表，刷新行情，发布同一份链、回执与地址绑定，然后依次重启并等待 devchain、devcollection、reconciliation 就绪。ledger 开启预存订阅后一直运行。驱动派生 `ledger-admin` 登记钱包、`collection-admin` 签发 normal 回执，并等待最多 90 秒确认到账。同一预发保留首个卖方和原始区块时间；`demo run deposits` 与卖方 setup 共用充值断点。
+Run `demo setup seller` separately to resume the seller phase. The driver merges the IAM registration digest into payment's development review list, refreshes market data and publishes the same chain, receipts and address bindings. It restarts devchain, devcollection and reconciliation in order, waiting for each to become ready. Ledger keeps running after its deposit subscription is enabled. The driver starts `ledger-admin` to register the wallet and `collection-admin` to sign the normal receipt. It waits up to 90 seconds for the credit. The same staging environment retains the first seller and original block times. `demo run deposits` and seller setup share a deposit checkpoint.
 
-状态在 `$STATE/demo-k8s/`；若挂载了内存盘，卸载后私有断点随之丢失。`-o` 支持 setup、单独阶段和 run，扩展名 .json 输出 JSON，其余输出 Markdown。争议退款在跨库环境核对预留 ID、序号、裁决摘要、人工复核记录、签名授权与业务余额。`refund-insufficient` 是另行运行的商户可用余额不足负例，需要独立支用样本。重复回执、`ledger-reader` 和 `ledger-matches` 仍为仅本机栈。通道的回调来源取登记时模拟器 Pod 的精确 IP，Pod IP 改变后按原审批流程更新。
+State is in `$STATE/demo-k8s/`. If you mounted a memory filesystem, unmounting it discards the private checkpoints. Setup, individual phases and run support `-o`. A .json extension selects JSON output. All others select Markdown. Dispute refund checks span databases and cover reservation IDs, sequence numbers, ruling digests, manual reviews, signed authorizations and business balances. Run `refund-insufficient` separately to test insufficient available merchant funds. It requires a sample where the merchant has independently spent funds. Duplicate receipts, `ledger-reader` and `ledger-matches` remain native-stack only. The channel registers the simulator Pod's exact IP as its callback source. If the Pod IP changes, update it through the original approval process.
 
-### 集群内夹具
+### In-cluster fixtures
 
 Run `/app/kaivo-demo serve-k8s [STATE_DIR]`. Mount `demo-fixtures-private/bot-token` read-only at `AIPAY_TELEGRAM_BOT_TOKEN_FILE` and, for the upstream bot, `demo-fixtures-private/upstream-bot-token` at `AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE`. The fixtures use these tokens at startup and to verify configuration requests. The merchant webhook URL defaults to `https://merchant.aipay.test/telegram/webhook`.
 
-| 端口 | 行为 |
+| Port | Behavior |
 |---|---|
-| 8081 | 模拟 Bot API，核验 token，记录消息、文档和删除 |
-| 8082 | 指定 Service 主机上的 POST /notify，验证商户 PID 和签名 |
-| 3128 | 仅允许 CONNECT 到夹具 Service 的 8082 |
-| 8088 | Pod 回环。GET 读取消息、通知、连接和文档；POST /config 使用 Bearer 认证，更新内存中的 webhook 和商户验签材料 |
+| 8081 | Mock Bot API. Checks tokens and records messages, documents and deletions. |
+| 8082 | POST /notify on the specified Service host. Verifies the merchant PID and signature. |
+| 3128 | Allows CONNECT only to port 8082 on the fixture Service. |
+| 8088 | Pod loopback. GET reads messages, notifications, connections and documents. POST /config uses Bearer authentication to update the in-memory webhook and merchant signature verification material. |
 
-驱动在 port-forward 建立后同步夹具，商户签发或更新密钥后再次同步。Pod 重启后，下次运行驱动时会重新装载验签材料。
+The driver synchronizes the fixtures after port-forward is established, and again after merchant keys are issued or updated. After a Pod restart, the next driver run reloads the verification material.
 
-## 本机 gRPC 传输
+## Native gRPC transport
 
-默认使用 mTLS。要验证 K8s 的身份路径，先准备本机栈并构建已接入 v0.8.0 传输入口的 iam、ledger、payment（含 notifier）、reconciliation、backend。在发布前使用同级工作区构建。
+The default is mTLS. To test the K8s identity path, prepare the native stack and build versions of iam, ledger, payment (including notifier), reconciliation and backend that use the v0.8.0 transport API. Before release, build from the sibling workspace.
 
 ```sh
 stack() { python3 -B dev/native/stack.py "$@"; }
@@ -249,7 +249,7 @@ stack transport plaintext
 stack transport status
 stack up
 stack status
-# 切回默认模式
+# Switch back to the default mode
 stack down
 stack transport mtls
 ```
@@ -260,9 +260,9 @@ In plaintext, payment and reconciliation call their respective gateways with ser
 
 The controller starts `kaivo-devtoken` before the gateways and stops it last. The issuer keeps its signing key in `native/token-issuer/issuer.key` with mode 0600. It creates a file for each caller and target in `PEERS` and `GATEWAYS` under `native/tokens/<caller>/<target>`. Tokens expire after ten minutes and rotate every four minutes. Each caller receives its own token directory. The gateways verify tokens with `token-issuer/jwks.json`, issuer `kaivo-native` and namespace `local`. Notifier uses its own identity, and the second ledger reader uses ledger's identity. The controller keeps the TLS settings on disk for the switch back to mTLS. Compose uses mTLS.
 
-## 本机遥测与日志
+## Native telemetry and logs
 
-准备好的栈默认使用文件日志，遥测关闭。先 `down`，选择模式，再 `up`。切换即时写入栈状态，可以复用已经生成的服务 env 文件。
+A prepared stack defaults to file logging with telemetry off. Run `down`, select the mode, then run `up`. Switching modes updates the stack state immediately and can reuse existing service env files.
 
 ```sh
 stack() { python3 -B dev/native/stack.py "$@"; }
@@ -273,11 +273,11 @@ stack up
 stack status
 ```
 
-本机模式需要已安装的 `otelcol-contrib` 或 `otelcol`，以及支持 OTLP 接收端和资源属性提升的 Prometheus。可在调用 `telemetry on` 时用 `AIPAY_DEV_OTELCOL_BIN` 与 `AIPAY_DEV_PROMETHEUS_BIN` 指定可执行文件。控制器将解析出的路径写入私有的 `native/telemetry.json`。Collector 和 Prometheus 先于业务进程启动，分别监听回环端口 4317 和 9090。配置见 `native/telemetry/`，Prometheus 数据保存在 `native/data/prometheus/`，保留两天。
+Native telemetry requires an installed `otelcol-contrib` or `otelcol` and a Prometheus build with an OTLP receiver and resource attribute promotion. When running `telemetry on`, you can set `AIPAY_DEV_OTELCOL_BIN` and `AIPAY_DEV_PROMETHEUS_BIN` to the executables. The controller writes the resolved paths to the private `native/telemetry.json`. Collector and Prometheus start before the service processes and listen on loopback ports 4317 and 9090, respectively. Configuration is in `native/telemetry/`. Prometheus stores two days of data in `native/data/prometheus/`.
 
-外部模式使用 `stack telemetry on --endpoint https://collector.example:4317`，端点须包含主机和端口。栈向 Go 服务注入指标端点、`local` 环境、`5s` 导出周期与 `3s` 导出超时（超时须小于周期）。仅对外部非回环 HTTP 端点添加明文许可。通过 `stack telemetry off` 关闭。所有切换均在停机时执行，`telemetry status` 可随时查看。
+For an external collector, use `stack telemetry on --endpoint https://collector.example:4317`. The endpoint must include a host and port. The stack configures Go services with the metrics endpoint, the `local` environment, a `5s` export interval and a `3s` export timeout. The timeout must be shorter than the interval. The stack grants plaintext permission only for an external non-loopback HTTP endpoint. Use `stack telemetry off` to disable telemetry. Stop the stack before switching modes. You can run `telemetry status` at any time.
 
-接入指标 provider 的服务运行并收到调用后，可在本机 Prometheus 的 `http://127.0.0.1:9090` 执行以下 PromQL。
+Once a service with a metrics provider is running and has handled calls, run the following PromQL in the local Prometheus at `http://127.0.0.1:9090`.
 
 ```promql
 kaivo_service_ready{deployment_environment_name="local"}
@@ -285,19 +285,19 @@ sum by (rpc_service, grpc_code) (rate(kaivo_rpc_server_duration_seconds_count[5m
 kaivo_queue_tasks{state="pending"}
 ```
 
-`stack logs stdout` 切到标准输出验证模式，`stack logs file` 恢复文件模式。支持该日志配置的服务在 stdout 模式下将 JSON 随 supervisor 写入 `native/logs/<服务>/process.log`。本机与 Compose 的新 env 文件均默认使用 `AIPAY_LOG_OUTPUT=file`。输出效果取决于各服务二进制接入的日志与指标版本。
+`stack logs stdout` switches to stdout for verification. `stack logs file` restores file logging. In stdout mode, the supervisor writes JSON from services that support this setting to `native/logs/<service>/process.log`. New native and Compose env files both default to `AIPAY_LOG_OUTPUT=file`. The output depends on the logging and metrics versions each service binary uses.
 
-## 阶段 2 演示驱动
+## Phase 2 demo driver
 
-使用本机进程栈。从 servicekit 根目录按上节准备、构建和迁移。已开通 form-md5 的本机网关栈见 [UG-7 原地升级步骤](#已有栈升级到-ug-7)。
+Use the native process stack. Prepare, build and migrate from the servicekit root as described above. For a native gateway stack already provisioned with form-md5, see the [UG-7 in-place upgrade steps](#upgrading-an-existing-stack-to-ug-7).
 
-先在一个终端启动模拟 Telegram API、商户接收端和 CONNECT 代理，并保持运行。
+In one terminal, start the mock Telegram API, merchant receiver and CONNECT proxy. Leave them running.
 
 ```sh
 python3 -B dev/native/stack.py demo serve
 ```
 
-在另一终端启动业务服务。驱动在预存阶段会按步骤重启本栈，upstream-sim 使用内存存储，应在预存完成后再运行订单场景。
+Start the services in another terminal. The driver restarts this stack during the deposit phase. upstream-sim uses in-memory storage, so run order scenarios after deposits finish.
 
 ```sh
 stack() { python3 -B dev/native/stack.py "$@"; }
@@ -336,17 +336,17 @@ stack demo run seller-offline
 stack demo run bot-notices
 stack demo run archived-work -o ../.local/dev/native/demo/reports/archived-work.md
 stack demo run statement -o ../.local/dev/native/demo/reports/statement.md
-# 需要商户独立支用余额至低于本单净额 N
+# Requires the merchant to spend funds independently until its available balance is below this order's net amount N
 stack demo run refund-insufficient
 ```
 
-- `stack demo run settle-refunds` 扫描演示卖方待提交凭证、待复核和异议期内的退款，支持旧订单。驱动按原单金额提交演示 PNG，完成 TOTP 与双人 WebAuthn 复核，等待核验授权和账本入账，核对卖方可用余额增加 Q、退款占用归零。中断后重跑同一命令可续办。
-- 已有本机栈在停机时，从目标工作区包含本轮代码的 servicekit 根目录执行 `python3 -B dev/native/stack.py demo-config`，更新 IAM 路由、开启 payment 退款通知，并将 payment 异议期与 reconciliation 异议期下限设为 10 秒。使用含本轮修改的 kaivo-demo 和已迁移的服务启动。
+- `stack demo run settle-refunds` scans the demo seller's refunds awaiting evidence or review or still in the objection window, including older orders. The driver submits a demo PNG for the original order amount, completes TOTP and two-person WebAuthn review, then waits for verification authorization and ledger posting. It checks that the seller's available balance increases by Q and the refund reservation falls to zero. Rerun the same command to resume after an interruption.
+- Stop an existing native stack and run `python3 -B dev/native/stack.py demo-config` from the servicekit root containing this round's code in the target workspace. It updates IAM routes, enables payment refund notifications and sets both payment's objection window and reconciliation's minimum objection window to 10 seconds. Start the updated kaivo-demo and the migrated services.
 - upstream-gateway v0.8.0 and later no longer migrate on start by default. Native and Compose gateway configs set `migrate_on_start = true`, and `demo-config` adds it to configs written before v0.8.0. A database that reports a schema version other than the gateway's expected version needs this switch or `upstream-gateway migrate` before the gateway starts.
-- Run an individual phase with `demo setup [iam|registry|packages|seller|channels|merchant]`. A plain `demo setup` runs them in order and stops at the first failure. All targets use Rust ABI v3 packages. Native and Compose require the trade gateway address in `payment.env`. Kubernetes checks both gateway addresses. [Package tools and layout](demo.md#网关制包与凭据)
+- Run an individual phase with `demo setup [iam|registry|packages|seller|channels|merchant]`. A plain `demo setup` runs them in order and stops at the first failure. All targets use Rust ABI v3 packages. Native and Compose require the trade gateway address in `payment.env`. Kubernetes checks both gateway addresses. [Package tools and layout](demo.md#gateway-packaging-and-credentials)
 - Gateway setup publishes `epay_v1`, `epay_v1_verify`, `sim_form_md5` and `sim_form_md5_verify`. Orders of 101–10000000 cents use EPay (`epay-demo`, PID 1001) and 1–100 cents use form-md5 (`md5-demo`).
-- `a144-not-sent` 和 `a144-not-found` 各下单 2.00 元，仅在启用 upstream-sim 测试控制接口的本机双网关栈运行。前者暂停监听 3 秒，核对重新获准建单、付款和放币。后者丢弃一次建单，先核对担保仍冻结，再用 payment 的开发专用命令 `dev backdate-create` 将最后一次建单时间回拨通道的 `unpaid_timeout_seconds` 加 120 秒，等待两次缺单核验和资金归还。预发和生产均禁止该回拨命令。
-- 升级网关后，已有通道和核验账户仍绑定原插件。两个 A144 场景都会在下单前读取绑定，若版本不足，从同级 upstream-gateway 的 HEAD 制包，通过双人审批发布并切换到 `epay_v1` ≥ 0.4.0、`epay_v1_verify` ≥ 0.3.0，回读版本和包摘要。已有订单继续使用建单时的交易插件。需使用包含这些版本的网关源码及 A144 版模拟器、payment（迁移 000021）和 reconciliation（迁移 000018）。
+- `a144-not-sent` and `a144-not-found` each create a 2.00 CNY order. They run only on the native stack with both gateways and the upstream-sim test control API enabled. The first pauses the listener for 3 seconds and checks that order creation is authorized again, the order is paid and funds are released. The second drops one create, checks that escrow remains reserved, then uses payment's development-only `dev backdate-create` to move the last create time back by the channel's `unpaid_timeout_seconds` plus 120 seconds. It waits for two independent missing-order checks and the return of funds. This backdating command is prohibited in staging and production.
+- After a gateway upgrade, existing channels and verification accounts still use their original plugins. Before creating an order, both A144 scenarios read the bindings. If the versions are too old, the driver builds packages from the sibling upstream-gateway HEAD, publishes and switches to `epay_v1` ≥ 0.4.0 and `epay_v1_verify` ≥ 0.3.0 with two approvals, then reads back the versions and package digests. Use gateway source containing these versions, the A144 simulator, payment with migration 000021 and reconciliation with migration 000018.
 - `a145-never-sent` pauses the simulator listener for 60 seconds and force-closes a 2.00 EPay order while payment is retrying an unsent create. It counts eligibility retries, checks for later dispatch grants and transmitted creates, and follows two independent missing-order observations through cancellation and return of the escrow. All five A145 scenarios require the native gateway stack and the simulator test control API. The four scenarios below also require payment in development mode for `dev backdate-create`.
 - `a145-stale-binding` builds the historical `epay_v1` 0.3.1 package from the sibling upstream-gateway tag `v0.5.0` and temporarily enables it on the trade account. Payment treats the missing order as an unavailable query. After the instruction TTL, the verification account recognizes the missing order twice and authorizes cancellation. Cleanup restores the newest published trade version with two approvals, including on failure.
 - `a145-unpaid-before-t` loses one create and waits for payment to record a missing order. It backdates the instruction anchors by the TTL plus 60 seconds and checks that risk obtained two approvals before the channel unpaid deadline. The proof links the independent observations to the ledger posting and excludes a system-inferred close.
@@ -358,19 +358,19 @@ stack demo run refund-insufficient
 - `dispute-return-paid` pays a 1.00 form-md5 order and disputes it before release. A return to the seller must produce HTTP 200 with business code 409 and `DISPUTE_RULING_OUTCOME_NOT_ALLOWED`, zero ruling requests, an unchanged ledger version and a DISPUTED order. Two approvers then sign the refund ruling. Two reviewers check the seller's evidence. After the objection window, the driver verifies independent refund authorization, one REFUNDED posting, seller available +Q, and unchanged merchant and fee balances. Requires payment migration 000025. **Pending native run**.
 - `ledger-adjustment` posts a seller credit, downloads its evidence and reverses it. It checks rejected submissions, approval separation and rollback of an underfunded debit. Run it after seller and registry setup on the native development stack, with other balance-changing scenarios idle.
 - `ledger-approvals-inbox` checks all three approval sources, enters ledger read-only mode, verifies four pending ledger request kinds, then exits and executes them. The USD policy advances one version at the same threshold. It requires the native development stack and the staff and approver registry setup.
-- main、duplicates、dispute、seller-offline、bot-notices、statement、archived-work、cancel 下单 2.00 元。本轮退款和 late-payment 场景每单 1.00 元，使用 form-md5 收银。商户 V2、争议裁决及平台运营发起的退款共用卖方举证、双人复核、独立授权与账本核销流程。每笔原单的实际通道记录在报告中。
-- `manual-refund` 验证放币后驳回首版凭证、审批第二版，以及卖方监听对平台复核路由返回 404。`manual-refund-failure` 验证放币前失败授权恢复原担保后正常放币。`late-payment` 等待平台取消后才付款，经主动查单和凭证双签结案。`refund-insufficient` 单独运行，报告会记录所需 N 与商户可用余额。
-- EPay 两实例的 `unpaid_timeout_seconds` 等于 payment 的付款指令有效期加 1 小时，向上取整秒。默认 10 分钟对应 T=4200 秒。cancel 在关单前只回拨原单查单应答的建单时间 T+120 秒，未付单须经两次间隔至少 5 秒的独立观测才归还担保。迟付单在首次观测后仍可收银付款。
-- 第 11 轮四个场景已于 2026-11-24 在本机进程栈通过，结果见[验证机记录](#2026-11-24-第-11-轮演示验收)。卖方场景会切换该金额对应的通道，通知场景会绑定演示商户群。归档场景按 payment 的真实退避等待，可用 `AIPAY_DEMO_ARCHIVE_WAIT=0s` 立即检查并留待续跑。对账场景优先使用已有文件，新栈可能要等到下一次 UTC+8 零点。详见[步骤与证据](demo.md#第-11-轮运行条件)。
-- 2026-11-22 的争议退款记录验证的是旧自动退款流程。当前人工退款场景的栈验收待运行。放币后场景也通过平台登记争议，登记失败会把现场状态写入报告。重跑同名场景沿用原单和已签材料。
-- `demo run 场景 -o 文件` 在每步结束时更新报告，失败时保留已有证据和错误。`.json` 输出 JSON，其他文件名输出 Markdown。默认的两份场景报告仍位于 `demo/reports/`。
-- `demo setup iam` 由管理员 1 邀请风控人员（`platform-risk`），管理员 2 批准，风控人员接受邀请后注册自己的 WebAuthn 凭据。风控人员提交风控策略和争议裁决。新策略的持有时间为本机 20 秒、Kubernetes 120 秒，已有通道沿用已批准的策略。运营登记争议，提交通道、方式、定价、插件和核验账户申请。每份审批材料都按提交人的 IAM 用户 ID 核对，再由两名已登记的审批人分别签署。
-- `demo setup seller` 以独立卖方私聊 `/start`、`/balance` 取得账户 ID，再按账户与 Telegram 用户在 IAM 只读事务中查询 `iam_telegram_bindings.user_id`。驱动把六项声明写入 `demo/declarations/seller.json`，用 `iam sellers activate` 登记，管理员 1 随后向同一账户和邮箱发邀请。卖方接受邀请并绑定 TOTP。报告将 `verification_ref` 和 `declared_by` 标为演示值。新栈的 `prepare` 和已有本机栈的 `demo-config` 都从 IAM 迁移属主连接生成私有的 `env/iam-sellers.env`，仅供卖方仪式读取。
-- 已在 IAM 登记的演示卖方可指定 `AIPAY_DEMO_SELLER_ACCOUNT_ID` 和 `AIPAY_DEMO_SELLER_EMAIL`。驱动用 `iam sellers list` 核对账户、邮箱并取得登记的用户 ID。已有网页资料的卖方可用私有文件 `AIPAY_DEMO_SELLER_PASSWORD_FILE` 和已绑定时的 `AIPAY_DEMO_SELLER_TOTP_FILE` 提供自己的因子。payment 的 `inputs/payment/seller-reviews.json` 仍需由审核方按 payment README 提供该卖方经核验的摘要、审核人和有效期。
-- 浏览器客户端直连回环 HTTP。平台、卖方、商户浏览器分别固定原始 Host 和 HTTPS Origin。每人单独保存 `__Host-` Cookie，每次门户写入前获取对应 CSRF，发送 Origin、X-CSRF-Token 和 Idempotency-Key。商户绑定页使用 HTML 中的 CSRF、enrollment ID 和 completion token。上游收银另走真实 HTTPS，验证本栈 CA。
-- 经营域名使用 merchant.aipay.test，通知 origin 为 `http://localhost:9082`，路径为 /notify。payment 拒绝回环 IP 字面量作为登记来源。notifier 在开发配置下允许 HTTP、回环及精确主机 localhost，先在本机解析并固定 IP，再通过 3128 发 CONNECT。演示代理仅接受 127.0.0.1 或 ::1 的 9082 端口，全部监听绑定 IPv4 回环。无需修改 DNS 或 hosts。已有自定义代理或 allowlist 时，应检查它们是否允许这个目标。
-- `duplicates` 使用 9122 上的临时 ledger 拉取副本。两个 mTLS 连接读取同一份属主已签回执，副本退出后核对原钱包分录与游标竞争日志。新数据集使用 7 微单位的 duplicate-delivery；旧数据集沿用 normal 的回执重放并要求零增量。旧控制版本样本通过 `ledger-matches pause|resume` 只切换 ledger 的 matches 来源，模拟器原单和签名流持续存在。若在争议登记前失败，续跑同一场景会保留观测顺序。放弃该样本时可执行 `stack ledger-matches resume` 恢复正常拉取；`stack down` 也会停掉临时副本。
-- 运行数据在 `../.local/dev/native/demo/`。state.json 含每人自己的演示密钥、计数、密码、一次性材料和步骤断点，仅限本机私有目录。reports 下同名 JSON、Markdown 逐步记录结果。重复运行复用本次开通或原订单。通知记录在 notifications.json，Bot API 删除消息后在 messages.json 清除正文并保留消息 ID。真实入口缺口、有限资金样本和每条验收证据见[演示清单](demo.md)。
+- main, duplicates, dispute, seller-offline, bot-notices, statement, archived-work and cancel create 2.00 CNY orders. This round's refund and late-payment scenarios use form-md5 checkout and 1.00 CNY per order. Refunds initiated by merchant V2, a dispute ruling or platform operations share the same seller evidence, two-person review, independent authorization and ledger settlement process. The report records each original order's actual channel.
+- `manual-refund` verifies rejection of the first evidence version after release, approval of the second and a 404 from the seller listener for the platform review route. `manual-refund-failure` verifies that a pre-release failure authorization restores the original escrow and normal release follows. `late-payment` pays only after platform cancellation and closes the case after an active query and two signatures on the evidence. Run `refund-insufficient` separately. Its report records the required N and the merchant's available balance.
+- The two EPay instances set `unpaid_timeout_seconds` to payment's instruction lifetime plus 1 hour, rounded up to whole seconds. The default 10 minutes gives T=4200 seconds. Before closing an order, cancel backdates only the create time in the original order's query response by T+120 seconds. Returning unpaid escrow requires two independent observations at least 5 seconds apart. A late payment can still be made at the cashier after the first observation.
+- All four round 11 scenarios passed on the native process stack on 2026-11-24. See the [validation record](#2026-11-24-round-11-demo-validation). The seller scenario toggles the channel for that amount. The notification scenario binds the demo merchant group. The archive scenario waits through payment's actual retry backoff. Use `AIPAY_DEMO_ARCHIVE_WAIT=0s` to check immediately and resume later. The statement scenario prefers existing files. A new stack may have to wait until the next midnight in UTC+8. See [steps and evidence](demo.md#round-11-run-requirements).
+- The 2026-11-22 dispute refund record covers the earlier automatic refund flow. Stack validation of the current manual refund scenarios is pending. The post-release scenario also registers a dispute through the platform. If registration fails, the report captures the state at failure. Rerunning the same scenario reuses the original order and signed material.
+- `demo run SCENARIO -o FILE` updates the report after each step and retains the evidence and error on failure. A `.json` file gets JSON. Other filenames get Markdown. Both default scenario reports are still in `demo/reports/`.
+- In `demo setup iam`, administrator 1 invites a risk officer (`platform-risk`) and administrator 2 approves. The officer accepts the invitation and registers a personal WebAuthn credential. The officer submits risk policies and dispute rulings. New policies use a 20-second hold on the native stack and 120 seconds on Kubernetes. Existing channels keep their approved policies. Operations staff register disputes and submit requests for channels, payment methods, pricing, plugins and verification accounts. Each approval payload is checked against the submitter's IAM user ID, then signed separately by two registered approvers.
+- `demo setup seller` registers a separate seller in a private chat with `/start` and obtains the account ID with `/balance`. It looks up `iam_telegram_bindings.user_id` by account and Telegram user in a read-only IAM transaction. The driver writes six declarations to `demo/declarations/seller.json` and registers them with `iam sellers activate`. Administrator 1 then invites the same account and email. The seller accepts and binds TOTP. The report marks `verification_ref` and `declared_by` as demo values. Both `prepare` on a new stack and `demo-config` on an existing native stack generate a private `env/iam-sellers.env` using the IAM migration owner connection. Only the seller setup reads it.
+- For a demo seller already registered in IAM, set `AIPAY_DEMO_SELLER_ACCOUNT_ID` and `AIPAY_DEMO_SELLER_EMAIL`. The driver uses `iam sellers list` to verify the account and email and retrieve the registered user ID. Sellers with an existing web profile can supply their own factors through private files specified by `AIPAY_DEMO_SELLER_PASSWORD_FILE` and, if TOTP is bound, `AIPAY_DEMO_SELLER_TOTP_FILE`. The reviewer must still supply the verified digest, reviewer and validity period for this seller in payment's `inputs/payment/seller-reviews.json` as described in the payment README.
+- Browser clients connect directly to loopback HTTP. The platform, seller and merchant browsers each pin the original Host and HTTPS Origin. Each person has a separate `__Host-` Cookie. Before each portal write, the browser obtains the corresponding CSRF token and sends Origin, X-CSRF-Token and Idempotency-Key. The merchant binding page uses the CSRF token, enrollment ID and completion token in the HTML. The upstream cashier uses real HTTPS and verifies the stack CA.
+- The business domain is merchant.aipay.test. The notification origin is `http://localhost:9082` and the path is /notify. Payment rejects loopback IP literals as registered origins. In development, notifier permits HTTP, loopback and the exact hostname localhost. It resolves and pins the IP locally before sending CONNECT through 3128. The demo proxy accepts only 127.0.0.1 or ::1 on port 9082. All listeners bind to IPv4 loopback. No DNS or hosts changes are required. Check that any custom proxy or allowlist permits this target.
+- `duplicates` uses a temporary ledger pull replica on 9122. Two mTLS connections read the same owner-signed receipt. After the replica exits, check the original wallet posting and cursor contention logs. New datasets use duplicate-delivery for 7 micro-units. Older datasets replay the normal receipt and require a zero balance change. The stale control version sample uses `ledger-matches pause|resume` to switch only ledger's matches source. The original simulator order and signed stream persist. If a run fails before dispute registration, resuming the same scenario preserves observation order. To abandon the sample, run `stack ledger-matches resume` to restore normal pulling. `stack down` also stops the temporary replica.
+- Run data is in `../.local/dev/native/demo/`. state.json contains each person's demo keys, counters, passwords, one-time material and step checkpoints. Keep it in the private local directory. The JSON and Markdown files with the same name under reports record results step by step. Reruns reuse the current setup or original order. notifications.json records notifications. After the Bot API deletes a message, messages.json clears its body and keeps the message ID. See the [demo checklist](demo.md) for missing service endpoints, funds sample limitations and evidence for each check.
 
 ### Buyer payments during an open dispute
 
@@ -395,9 +395,9 @@ Run `stack demo run SCENARIO` on the native gateway stack after seller, channel 
 
 Rerun the same command to resume. To start a fresh sample, remove that scenario's `finished/SCENARIO` and `step/SCENARIO/...` entries from `state.json` while the driver is stopped. The new run uses fresh order and command keys. Each mismatch override applies only to its order and changes the simulated query response. The cashier still collects the original order amount.
 
-## 本机卖方预存
+## Native seller deposits
 
-先按上面的步骤建栈、执行迁移，取得演示驱动实际开立的卖方账户 UUIDv7。已有本机栈可保留状态，停机后用原管理员连接依次执行 `provision`、`build`、`migrate`。预存阶段默认关闭，只在本机进程版提供。
+Set up and migrate the stack as described above and obtain the seller account UUIDv7 actually created by the demo driver. For an existing native stack, keep its state, stop it and run `provision`, `build` and `migrate` in order with the original admin connection. The deposit phase defaults to off and is available only on the native process stack.
 
 ```sh
 stack() { python3 dev/native/stack.py "$@"; }
@@ -407,7 +407,7 @@ stack deposits-on --seller-account-id "$SELLER_ACCOUNT_ID"
 stack up
 stack status
 stack head
-# 先按 demo.md 确认 ledger 已登记回执时间可用的汇率，检查钱包科目与三项基线余额，再发布
+# Before publishing, follow demo.md to check the ledger rate at receipt time, the wallet account and all three baseline balances.
 stack receipt add normal
 stack receipt add normal
 stack receipt replay normal
@@ -416,16 +416,16 @@ stack receipt add mismatch
 stack receipt add unfinalized
 ```
 
-- `deposits-on` 从演示规格生成 `../.local/dev/native/deposits/`。首次可传 `--spec FILE`；已有数据集按原卖方复用。切换阶段前执行 `down`。`deposits-on --seller-account-id "$SELLER_ACCOUNT_ID" --finalized 3` 后再 `up`，可使待确认样本继续核验。`deposits-off` 后再 `up` 即回到普通阶段，流头与数据库历史保留。
-- 独立生成命令为 `python3 -B dev/deposit_scenario.py --seller-account-id "$SELLER_ACCOUNT_ID" --out "$NEW_DIRECTORY"`。默认规格含区块间隔、latest/finalized、每笔转账的 key、块高、链上原始金额、可选回执金额及重放目标。可在规格中同时提供已有的 `address_id`（UUIDv7）和 `deposit_address`，默认按卖方确定性生成。见[默认规格](deposit_spec.json)。
-- 创世块取生成时刻的 Unix 整秒，后续每块按 `block_seconds` 递增，默认 3 秒。回执的 `confirmed_at` 取所属区块的 UTC 时间。重启、重读及调整 finalized 高度都复用落盘数据，包括旧版的固定时间。生成新数据集才会采用新的起点。
-- `scenario.json` 是生产者输入，含 chain_id、地址绑定、钱包科目、按键索引的 receipts 和 replay_key。每张回执列出交易哈希、全块日志索引、十进制 raw_amount、整数 units、块高、块哈希和 UTC 确认时间。`chain.json` 是独立 RPC 输入，含 chain_id、finalized、有序 blocks 和按交易哈希索引的 receipts；块头、回执和 Transfer 日志使用 EVM RPC 字段与十六进制编码。`bindings.json` 向 reconciliation 提供 version 和有起止块高的 bindings，`reconciliation.env` 选择 bsc-usdt-v1、独立节点和 development_allow 筛查策略。
-- 栈分别在各进程私有环境下执行 `kaivo-devcollection serve`、`kaivo-devcollection receipt add|replay SCENARIO RECEIPT_KEY`、`kaivo-devcollection head` 和 `kaivo-devchain serve -dataset FILE [-listen IP:PORT] [-finalized HEIGHT]`。devcollection 在 127.0.0.1:9106 使用 collection 证书与固定的 collection-dev 签名钥匙；仅 ledger 和 reconciliation 可连接。devchain 在 127.0.0.1:8545 只读回答 eth_chainId、eth_getBlockByNumber（第二参数 false）和 eth_getTransactionReceipt。
-- 第一笔到账前须开立对应的 collection_wallet，且 ledger 已登记 `observed_at <= confirmed_at` 的 USDT/USD 汇率。驱动在发回执前用只读查询核对。已因缺汇率隔离的转账是终态，补汇率后重放也无法入账。人工核对和重新验收步骤见[卖方预存验收](demo.md#卖方预存验收)。
+- `deposits-on` generates `../.local/dev/native/deposits/` from the demo spec. On the first run you can pass `--spec FILE`. An existing dataset is reused for its original seller. Run `down` before switching phases. Run `deposits-on --seller-account-id "$SELLER_ACCOUNT_ID" --finalized 3` followed by `up` to continue verifying the sample awaiting finality. Run `deposits-off` followed by `up` to return to the normal phase. The stream head and database history are retained.
+- The standalone generator command is `python3 -B dev/deposit_scenario.py --seller-account-id "$SELLER_ACCOUNT_ID" --out "$NEW_DIRECTORY"`. The default spec includes the block interval, latest/finalized heights and each transfer's key, block height, raw on-chain amount, optional receipt amount and replay target. You can supply an existing `address_id` (UUIDv7) and `deposit_address` together in the spec. By default, the generator derives them deterministically for each seller. See the [default spec](deposit_spec.json).
+- The genesis block uses the generation time in whole Unix seconds. Each subsequent block advances by `block_seconds`, which defaults to 3 seconds. A receipt's `confirmed_at` is its block's UTC time. Restarts, rereads and changes to the finalized height reuse the persisted data, including fixed times from older versions. Only generating a new dataset sets a new start time.
+- `scenario.json` is the producer input. It contains chain_id, address bindings, the wallet account, receipts indexed by key and replay_key. Each receipt lists the transaction hash, block-wide log index, decimal raw_amount, integer units, block height, block hash and UTC confirmation time. `chain.json` is the independent RPC input. It contains chain_id, finalized, ordered blocks and receipts indexed by transaction hash. Block headers, receipts and Transfer logs use EVM RPC fields and hexadecimal encoding. `bindings.json` supplies reconciliation with version and bindings with start and end block heights. `reconciliation.env` selects bsc-usdt-v1, an independent node and the development_allow screening policy.
+- The stack runs `kaivo-devcollection serve`, `kaivo-devcollection receipt add|replay SCENARIO RECEIPT_KEY`, `kaivo-devcollection head` and `kaivo-devchain serve -dataset FILE [-listen IP:PORT] [-finalized HEIGHT]` in each process's private environment. devcollection uses the collection certificate and fixed collection-dev signing key at 127.0.0.1:9106. Only ledger and reconciliation can connect. devchain at 127.0.0.1:8545 serves read-only eth_chainId, eth_getBlockByNumber (second parameter false) and eth_getTransactionReceipt requests.
+- Before the first deposit, open the corresponding collection_wallet and register a USDT/USD rate in ledger with `observed_at <= confirmed_at`. The driver checks this with a read-only query before sending a receipt. A transfer quarantined for a missing rate is terminal. Replaying it after adding a rate cannot post it. See [seller deposit validation](demo.md#seller-deposit-validation) for manual checks and how to repeat validation.
 
 ## Compose
 
-需要支持 `env_file.format: raw` 的 Docker Compose（2.30+）、BuildKit 和能读取私有 Go 模块的 `AIPAY_MODULES_TOKEN`。准备脚本沿用相同的 OpenSSL、Go 和同级源码要求。
+You need Docker Compose with `env_file.format: raw` support (2.30+), BuildKit and an `AIPAY_MODULES_TOKEN` that can read private Go modules. The preparation script has the same OpenSSL, Go and sibling source requirements.
 
 ```sh
 python3 dev/prepare.py
@@ -436,64 +436,64 @@ dc ps -a
 dc down
 ```
 
-两个网关与 payment、reconciliation 共用 upstream-sim 的网络命名空间，插件从回环访问模拟器。upstream-sim 将 9107、9108 发布到宿主回环。网关镜像只从 Rust 构建阶段复制二进制，属主镜像构建时从同级 protobuf 取得本地契约。旧卷的处理见[升级步骤](#从-ug-4-之前的栈升级)。
+The two gateways, payment and reconciliation share the upstream-sim network namespace. Plugins access the simulator over loopback. upstream-sim publishes 9107 and 9108 to host loopback. The gateway image copies only the binary from the Rust build stage. The service owner images use local contracts from the sibling protobuf repository at build time. See the [upgrade steps](#upgrading-a-stack-from-before-ug-4) for existing volumes.
 
-运行中再次执行 `python3 dev/prepare.py --refresh-market` 即可，reconciliation 会自动载入新行情。ledger 会定期重读挂载目录中的汇率文件。
+Run `python3 dev/prepare.py --refresh-market` again while the stack is running. Reconciliation loads the new market data automatically. Ledger periodically rereads the rate file in the mounted directory.
 
-**未在本机验证**。本轮仅静态解析 Compose 和交叉检查配置。新项目名为 `aipay-p2`，独占 `../.local/dev/compose/` 与独立命名卷，避免接管旧五服务栈的用户、卷或密钥。切换前应停止占用相同宿主端口的旧栈或本机进程。普通 `down` 保留卷，`down -v` 会删除数据库和队列卷。
+**Local validation is pending.** This round covered static Compose parsing and configuration cross-checks only. The new project name is `aipay-p2`. It has exclusive use of `../.local/dev/compose/` and separate named volumes so it does not take over users, volumes or keys from the old five-service stack. Before switching, stop any old stack or native process using the same host ports. A regular `down` preserves volumes. `down -v` deletes the database and queue volumes.
 
-每个数据库服务在自身迁移容器成功退出后启动。Docker 中 payment、reconciliation 与 upstream-sim 共用网络命名空间，以使两份固定 manifest 的 127.0.0.1 域名限制和实际模拟器同时成立。容器间 gRPC 仍核验命名的服务身份；挂载按身份划分。backend、notifier、收银和既有 OTLP Collector / Jaeger 分别有独立容器。宿主端口仅发布到回环，数据库及两个 Redis 在私网。Jaeger UI 端口 16686，OTLP/gRPC 端口 4317。默认代理和 Bot API 回环地址在各自容器内，实际投递/收发需要可达的测试端。
+Each database-backed service starts after its own migration container exits successfully. In Docker, payment and reconciliation share the upstream-sim network namespace so the simulator is reachable at 127.0.0.1 as restricted by both pinned manifests. Inter-container gRPC still verifies named service identities. Mounts are separate for each identity. Backend, notifier, cashier and the existing OTLP Collector / Jaeger each have separate containers. Host ports are published only on loopback. The database and both Redis instances are on the private network. The Jaeger UI uses port 16686 and OTLP/gRPC uses port 4317. The default loopback addresses for the proxy and Bot API refer to their respective containers. Actual delivery and messaging require reachable test endpoints.
 
-## 验证机记录
+## Validation records
 
-先运行 `GOWORK=off make check`，再按本机步骤核对业务库和 collection_dev 的迁移退出码、所选阶段的进程与流就绪状态。可用 `AIPAY_TEST_SIM_BINARY=../.local/dev/native/bin/upstream-sim python3 -B dev/native/test_stack.py -v` 单独复查配置生成、行情幂等和进程归属。支付验收另需记录真实的订单/冻结 ID、账本序号、余额前后值、审批人与流游标，见[演示清单](demo.md)。
+Run `GOWORK=off make check` first. Then follow the native steps to check migration exit codes for the service databases and collection_dev, along with process and stream readiness for the selected phase. Use `AIPAY_TEST_SIM_BINARY=../.local/dev/native/bin/upstream-sim python3 -B dev/native/test_stack.py -v` to recheck configuration generation, market data idempotency and process ownership separately. Payment validation also requires actual order and hold IDs, ledger sequence numbers, balances before and after, approvers and stream cursors. See the [demo checklist](demo.md).
 
-### 2026-11-20 阶段 2 演示验收
+### 2026-11-20 phase 2 demo validation
 
-在 macOS arm64 验证机上，用本机进程栈完成了一轮完整验收：
-- PostgreSQL 18 使用单独实例（55433），与集成测试实例分开。原因是集成测试会建 `iam_app` 等同名角色，栈拒绝接管；
-- 缓存 Redis 用 0–5 号库，重建栈前要清空这几个库，否则 backend 会把旧的 Telegram update_id 当成重放；
-- 服务版本：protobuf v0.14.0，以及各属主当日的工作区版本。
+A full validation run used the native process stack on a macOS arm64 validation host.
+- PostgreSQL 18 ran on a dedicated instance (55433), separate from integration tests. Those tests create roles with the same names, such as `iam_app`, which the stack refuses to take over.
+- The Redis cache used DBs 0–5. These had to be cleared before rebuilding the stack because backend would otherwise treat old Telegram update_id values as replays.
+- Service versions were protobuf v0.14.0 and each owner's workspace version on that date.
 
-| 阶段或场景 | 结果 |
+| Phase or scenario | Result |
 | --- | --- |
-| `demo setup`（IAM、登记、插件、卖方预存、通道与核验、商户 bot） | 通过 |
-| `main` | 通过：商户 +N、平台费用 +F、卖方担保 Q 结束，Q=N+F |
-| `cancel` | 通过：未付两次观察后归还；两次观察之间迟付时中止 |
-| `refund-before-release` | 通过 |
-| `refund-after-release` | 主流程通过；余额不足样本按已知限制停止：没有商户支用入口，随 M5 提现交付 |
-| `dispute` | 通过：v0.14.0 裁决触发 → reconciliation 独立复核 → 放币 |
-| `duplicates` | 通过：同一签名信封只入账一次；旧控制版本授权被隔离，随后以当前版本裁决收尾 |
+| `demo setup` (IAM, registration, plugins, seller deposits, channels and verification, merchant bot) | Passed |
+| `main` | Passed. Merchant +N, platform fees +F, seller escrow Q closed, Q=N+F. |
+| `cancel` | Passed. The `未付` (unpaid) sample returned escrow after two observations. In `两次观察之间迟付` (late payment between observations), cancellation stopped. |
+| `refund-before-release` | Passed |
+| `refund-after-release` | Main flow passed. `余额不足样本` (insufficient balance sample) stopped at the known limitation. Merchant spending requires the withdrawal entry point planned for M5. |
+| `dispute` | Passed. A v0.14.0 ruling triggered independent verification by reconciliation, then release. |
+| `duplicates` | Passed. The same signed envelope posted only once. The stale control version authorization was quarantined, followed by `当前版本裁决收尾` (finish with a ruling on the current version). |
 
-运行要点：
-- 每个场景开始前刷新行情（`refresh-market`），报价有效期 10 分钟。
-- IAM 对同一 Telegram 用户的 `/start` 按 5 分钟 3 次限流，setup 和前面的场景都计入。驱动按本地记录排队，被拒绝时再等一个完整窗口重试一次；连续执行多个场景时，建议每个场景之间间隔约 2 分钟。
-- 驱动在每个场景开头发 `/start`，刷新商户的 Telegram 会话（IAM 闲置 30 分钟后过期）。
-- IAM 对每个账户的 TOTP 校验（含成功）按 5 分钟 5 次计数，驱动每个窗口最多使用 4 次。
-- 卖方审核资料写在 `inputs/payment/seller-reviews.json`。`demo setup seller` 的“开发卖方审核资料”步骤按 IAM 登记的账户、用户和邮箱生成摘要，以 `kaivo-demo-development` 名义写入 7 天有效的记录，本机与 K8s 相同；payment 每次核对时重读该文件，无需重启。
+Operating notes
+- Refresh market data (`refresh-market`) before each scenario. Quotes are valid for 10 minutes.
+- IAM limits `/start` to 3 requests per Telegram user in 5 minutes, including setup and prior scenarios. The driver queues requests using its local record. After a refusal, it waits a full window and retries once. When running multiple scenarios in sequence, allow about 2 minutes between them.
+- At the start of each scenario, the driver sends `/start` to refresh the merchant's Telegram session. IAM expires idle sessions after 30 minutes.
+- IAM counts all TOTP checks, including successful ones, toward a limit of 5 per account in 5 minutes. The driver uses at most 4 per window.
+- Seller review data is in `inputs/payment/seller-reviews.json`. The `开发卖方审核资料` (development seller review data) step of `demo setup seller` generates a digest from the account, user and email registered in IAM. It writes a record under `kaivo-demo-development` valid for 7 days on both native and K8s stacks. Payment rereads the file for each check.
 
-### 2026-11-24 第 11 轮演示验收
+### 2026-11-24 round 11 demo validation
 
-同一验证机与本机进程栈，在已有开通数据上升级到 protobuf v0.15.1 与各属主当日的工作区版本，先迁移再重启服务和 `demo serve`，没有重新开通。
+On the same validation host and native process stack, the existing setup was upgraded to protobuf v0.15.1 and each owner's workspace version on that date. Migrations ran before the services and `demo serve` were restarted. Provisioning was not repeated.
 
-| 场景 | 结果 |
+| Scenario | Result |
 | --- | --- |
-| `main` | 通过 |
-| `seller-offline` | 通过：下线期间新单被拒，下线前已付款的订单照常放币，重新上线后新单成功；`seller_online_version` 加一，`control_version` 不变 |
-| `bot-notices` | 通过：私聊和已绑定群各收到一次"已收款"和"资金已可用"，开通时的审核结果有投递记录 |
-| `statement` | 通过：UTC+8 零点日结后私聊收到 zip，清单用 ledger 报表公钥验签，三个文件的 SHA-256 与 4 条分录逐行一致；群内命令只引导私聊 |
-| `archived-work` | 通过：订单任务 11 次尝试后归档，运维再认证后填原因恢复，审计和 worker 重新领取均有记录，约 2 小时 26 分钟 |
-| `cancel` | 通过：迟付一单现在等到放币，并按该单基线核对卖方 −Q、商户 +N、费用 +F |
-| `refund-before-release` | 通过 |
-| `refund-after-release` | 主流程通过；余额不足样本仍按已知限制停止，随 M5 |
-| `dispute` | 通过 |
-| `duplicates` | 通过 |
-| `dispute-refund-before-release`、`dispute-refund-after-release` | 2026-11-22 通过，本轮未重跑 |
+| `main` | Passed |
+| `seller-offline` | Passed. New orders were rejected while the channel was offline. An order paid before it went offline released normally, and `上线后新单` (new order after going online) succeeded. `seller_online_version` increased by one and `control_version` stayed the same. |
+| `bot-notices` | Passed. The private chat and bound group each received `已收款` (payment received) and `资金已可用` (funds available) once. A delivery record exists for the review result from setup. |
+| `statement` | Passed. The private chat received a zip after daily close at midnight UTC+8. The manifest signature verified with ledger's statement public key. The SHA-256 digests of all three files matched, and the contents matched 4 journal lines row by row. Group commands directed users to private chat. |
+| `archived-work` | Passed. The order task was archived after 11 attempts. Operations staff reauthenticated, entered a reason and restored it. Both the audit and the worker reclaim were recorded. This took about 2 hours 26 minutes. |
+| `cancel` | Passed. The driver now waits for the `迟付` (late payment) order to release and checks seller −Q, merchant +N and fees +F against that order's baseline. |
+| `refund-before-release` | Passed |
+| `refund-after-release` | Main flow passed. `余额不足样本` still stopped at the known limitation pending M5. |
+| `dispute` | Passed |
+| `duplicates` | Passed |
+| `dispute-refund-before-release`, `dispute-refund-after-release` | Passed on 2026-11-22. Neither was rerun this round. |
 
-运行中发现并已在驱动修复：
-- 连续运行多个场景时，商户 `/start` 超过 IAM 每用户 5 分钟 3 次的注册限速而被拒。驱动现在按发送者排队，达到上限时打印预计等待时间。
-- `cancel` 的迟付一单原先在风控持有时就结束场景，随后自动放币，落进下一个场景的余额测量区间。现在迟付一单要等到放币；每个担保样本取余额基线前，也先等卖方和商户的在途持有归零，2 分钟不归零就停止并列出遗留订单。
-- 商户 bot 的 `/orders` 按订单 ID 升序、每页 20 条。演示商户累计超过 20 单后，新单不在第一页。驱动改为按商户单号在 payment 只读查到订单 ID，再用 `/order` 核对 bot 视图。
+The following issues found during the run have been fixed in the driver.
+- During consecutive scenarios, the merchant's `/start` requests exceeded IAM's registration limit of 3 per user in 5 minutes and were rejected. The driver now queues requests per sender and prints the expected wait when the limit is reached.
+- The `迟付` order in `cancel` previously ended the scenario during the risk hold. Automatic release then fell inside the next scenario's balance measurement. The driver now waits for the late payment to release. Before recording `余额基线` (balance baseline) for each escrow sample, it also waits for the seller's and merchant's in-flight holds to reach zero. After 2 minutes with outstanding holds, it stops and lists the remaining orders.
+- The merchant bot's `/orders` sorts by order ID ascending, with 20 orders per page. Once the demo merchant had more than 20 orders, new orders no longer appeared on the first page. The driver now looks up the order ID by merchant order number with a read-only payment query and checks the bot view with `/order`.
 
 ## Local Telegram bots
 

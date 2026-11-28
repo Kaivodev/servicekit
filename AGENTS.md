@@ -1,12 +1,12 @@
-# Kaivo 微服务运行库
+# Kaivo microservice runtime
 
-- 只提供配置、mTLS/gRPC 与任务生命周期、追踪、连接与迁移工具，以及业务签名、签名事件、方法授权与审批校验等与业务无关的安全基础；不拥有业务模型、业务数据库、用户身份或授权规则（方法策略来自 protobuf 契约）。
-- 使用官方 grpc-go，mTLS 为默认。按 A129，K8s 使用明文加 ServiceAccount 投射令牌，必须显式配置。除标准健康探针外，不允许无身份的明文调用。
-- 服务端提供方法级授权拦截器：按 protobuf 方法策略检查调用方与 IAM 认证证明，未声明策略的方法默认拒绝；核验结果以只读上下文交给业务，业务不得放宽。服务证书热加载与短期数据库、Redis 凭据刷新不要求重启，生产配置拒绝长期静态密码。拦截器与证书热加载已在 M0 实现；短期凭据刷新随云平台在 M6 落地，当前未实现。
-- 各服务显式组装依赖、独立拥有数据库和迁移；不引入全局 ServiceContext、完整 Store 或隐式注册。
-- 项目异步队列统一使用 Redis + Asynq；公共 queue 适配只管理连接、生命周期和观测，任务 handler、outbox 与业务幂等仍由服务拥有，不隐式注册任务。
-- 连接串、私钥、token、请求正文不进入日志和错误响应；对外错误使用安全消息。
-- 公共库使用版本化发布，保持已发布版本不可变，不提交本机绝对路径 replace。
-- 修改代码执行 make fmt check；涉及存储或实际通信时运行隔离依赖与真实 TLS 集成测试。
-- 文档保持简短，区分可运行基础与未实现的业务能力。未授权不提交或推送。
-- 提交遵循 Conventional Commits，正文包含 AI-Context、Decisions、Validation、Follow-up。
+- Provide shared configuration, mTLS/gRPC and task lifecycle management, tracing, connection and migration tools, and security functions for business signatures, signed events, method authorization and approval verification. Services own their business models, databases and user identities. Authorization rules come from method policies in the protobuf contracts.
+- Use official grpc-go with mTLS by default. Under A129, K8s requires explicit configuration for plaintext gRPC with projected ServiceAccount tokens. Only standard health probes may use plaintext without authentication.
+- The server authorization interceptor checks the caller and IAM assertion against the protobuf method policy. It denies methods without a policy by default. Services receive the result in a read-only context and must enforce it. Service certificate reloads and short-lived database and Redis credential refreshes must work without a restart. Production configuration rejects long-lived static passwords. M0 implements the interceptor and certificate reloads. Short-lived credential refresh is planned for M6 with the cloud platform.
+- Each service wires its dependencies explicitly and owns its database and migrations. Avoid a global ServiceContext, an all-purpose Store or implicit registration.
+- Use Redis + Asynq for asynchronous queues. The shared queue adapter manages connections, lifecycle and observability. Each service owns its task handlers, outbox and business idempotency, and registers its tasks explicitly.
+- Keep connection strings, private keys, tokens and request bodies out of logs and error responses. Use safe messages for external errors.
+- Publish versioned releases of the shared library. Keep released versions immutable. Never commit a Go replace directive with an absolute local path.
+- Run make fmt check after code changes. For changes involving storage or actual communication, run integration tests with isolated dependencies and real TLS.
+- Keep documentation short. Distinguish working infrastructure from business features still to be implemented. Obtain authorization before committing or pushing.
+- Follow Conventional Commits. Include AI-Context, Decisions, Validation and Follow-up in the commit body.

@@ -1,20 +1,20 @@
-# 阶段 2 演示验收
+# Phase 2 demo validation
 
-验收以 [开发计划](../../docs/plan/development-plan.md)、[审批和资金契约](../../docs/design/contracts.md) 及验证机生成的 `demo/reports` 为准。命令见 [本机运行步骤](README.md#阶段-2-演示驱动)。以下状态区分了驱动覆盖、已执行的验证和仍需属主提供的入口。
+Acceptance is based on the [development plan](../../docs/plan/development-plan.md), the [approval and funds contracts](../../docs/design/contracts.md) and the validation host's `demo/reports`. For commands, see the [native run instructions](README.md#phase-2-demo-driver). The status entries below distinguish driver coverage, completed validation and endpoints that service owners still need to provide.
 
-## 网关制包与凭据
+## Gateway packaging and credentials
 
 All targets use Rust ABI v3 packages. Native and Compose require the trade gateway address in `payment.env`. Kubernetes requires the trade and verification addresses in their respective ConfigMaps. Native plaintext transport runs both gateways with service tokens. [Kubernetes configuration and package versions](README.md#kubernetes-gateway-overlay)
 
-`demo setup packages` 从同级 upstream-gateway 的 HEAD 克隆已提交内容，用该提交的 pluginctl 对 `sim_form_md5`、`sim_form_md5_verify`、`epay_v1`、`epay_v1_verify` 分别 build、package、replay。使用 Git、Cargo、Rust 1.99.1（`wasm32-unknown-unknown`）、wasm-tools 1.263.0 和 Python 3.14.7，构建主机见网关的 build-config.json。源码已含生成好的绑定，重新生成绑定时使用 wit-bindgen-cli 0.63.0。也可将 `KAIVO_DEMO_PLUGIN_PACKAGES` 指向含上述四个包的目录，每包提供 `<code>/manifest.json`、`plugin.wasm`、`fixtures/`。驱动校验 ABI v3、提交及规范 manifest，与存在的同级仓库核对 HEAD，并对原始 manifest 和 wasm 的连续字节计算 SHA-256。
+`demo setup packages` clones the committed content at HEAD of the sibling upstream-gateway repository. It uses pluginctl from that commit to build, package and replay `sim_form_md5`, `sim_form_md5_verify`, `epay_v1` and `epay_v1_verify` individually. The build uses Git, Cargo, Rust 1.99.1 (`wasm32-unknown-unknown`), wasm-tools 1.263.0 and Python 3.14.7. For the build host, see the gateway's build-config.json. The source includes generated bindings. To regenerate them, use wit-bindgen-cli 0.63.0. Alternatively, set `KAIVO_DEMO_PLUGIN_PACKAGES` to a directory containing the four packages, each with `<code>/manifest.json`, `plugin.wasm` and `fixtures/`. The driver checks ABI v3, the commit and the canonical manifest. If the sibling repository is present, it checks HEAD. It computes SHA-256 over the raw manifest bytes followed by the wasm bytes.
 
-插件 manifest 中 `secrets` 的键是凭据 JSON 的字段名，值是密钥类型。form-md5 使用私有 handoff 目录中的 `trade.json`（`shared`）和 `query.json`（`query_key`）。驱动按预分配通道 ID 写入交易凭据，核验凭据仍需独立见证。
+In the plugin manifest, the keys of `secrets` are the field names in the credentials JSON and their values are the secret types. form-md5 uses `trade.json` (`shared`) and `query.json` (`query_key`) in the private handoff directory. The driver writes trade credentials against the preallocated channel ID. Verification credentials still require an independent witness.
 
-EPay 的两个 manifest 均声明 `{"merchant_key":"shared"}`。`prepare` 将模拟器 `epay-demo` 的 32 位商户 KEY 写入 `handoff/epay.json` 的唯一字段 `merchant_key`。按 A136 ③，交易与核验实例分别密封同一个 KEY。核验见证比对模拟器的 `shared_secret` 及已密封交易凭据的摘要，两份审批材料各自绑定本域引用和同一规范摘要。支付、核验插件版本分别至少为 0.3.0、0.2.0，两份 manifest 均须声明必填字符串 `unpaid_timeout_seconds`。
+Both EPay manifests declare `{"merchant_key":"shared"}`. `prepare` writes the simulator's 32-character merchant KEY for `epay-demo` to the only field in `handoff/epay.json`, `merchant_key`. Under A136 ③, the trade and verification instances each seal the same KEY. The verification witness checks the credentials against the simulator's `shared_secret` and compares their digest with that of the sealed trade credentials. Each approval payload binds its own domain's reference and the same canonical digest. The payment and verification plugin versions must be at least 0.3.0 and 0.2.0, respectively. Both manifests must declare `unpaid_timeout_seconds` as a required string.
 
-## 已开通 form-md5 的本机栈
+## Native stack with form-md5 already provisioned
 
-在原栈所在工作区使用含本轮改动的 servicekit 和支持 `query_addtime_backdate_seconds` 的同级 upstream-sim。保持 `demo serve` 运行，从 servicekit 根目录执行以下命令。
+In the original stack's workspace, use servicekit with this round's changes and sibling upstream-sim source that supports `query_addtime_backdate_seconds`. Keep `demo serve` running and run the commands below from the servicekit root.
 
 ```sh
 stack() { python3 -B dev/native/stack.py "$@"; }
@@ -29,44 +29,44 @@ stack demo run seller-offline
 stack demo run cancel
 ```
 
-`epay-on` supports stopped native gateway stacks with either mTLS or plaintext gRPC. `build --workspace` 会更新驱动，并用临时 modfile、`GOWORK=off` 从 `./cmd/upstream-sim` 重编原栈的模拟器。开通阶段沿用 md5 断点，对仍使用旧上限的通道双批限额，再完成 EPay 的发布、绑定与核验。若 `stack coverage status` 显示 attestation，放币和取消需要有效证明，可在停机期间、`up` 之前执行 `stack coverage file`。
+`epay-on` supports stopped native gateway stacks with either mTLS or plaintext gRPC. `build --workspace` updates the driver and rebuilds the original stack's simulator from `./cmd/upstream-sim` with a temporary modfile and `GOWORK=off`. Provisioning reuses the md5 checkpoints, obtains two approvals to lower limits for channels still using the old maximum, then completes EPay publication, binding and verification. If `stack coverage status` shows attestation, release and cancellation require a valid attestation. Run `stack coverage file` while the stack is stopped, before `up`.
 
-## 本机域名池验收
+## Native domain pool validation
 
-在独立的 native 栈使用 `prepare --domain-pool`，已有停机栈使用 `demo-config --domain-pool`。backend 须包含 `wip/a154-backend` 的迁移 000007，IAM 须有 000023。迁移后完成常规 setup，已有 setup 补跑 `demo setup registry`。保持模拟器、`demo serve`、两套网关和已开通的 V1、V2 商户应用可用。执行 `python3 -B dev/native/stack.py demo run domain-pool`。
+Use `prepare --domain-pool` on a separate native stack, or `demo-config --domain-pool` on an existing stopped stack. Backend must include migration 000007 from `wip/a154-backend` and IAM must include 000023. Complete regular setup after migration. If setup is already complete, run `demo setup registry`. Keep the simulator, `demo serve`, both gateways and provisioned V1 and V2 merchant applications available. Run `python3 -B dev/native/stack.py demo run domain-pool`.
 
-驱动先读取全部四个主机的最近探测。DNS、TLS 须标记为测试通过，HTTPS 须在本机公网端口实测通过。收银台必须已有真实 SPA 检查结果，报告记录其布尔值。当前 backend 公网监听未托管伙伴的 `/c` 静态页面，SPA 可显示失败。backend 启用闸门检查最近十分钟的 DNS、TLS 和 HTTPS。
+The driver first reads the latest probes for all four hosts. DNS and TLS must be marked as passing in the test, and a real HTTPS probe must pass on the local public listener. The cashier must have an actual SPA check result. The report records its boolean value. The current backend public listener does not serve the partner's static `/c` page, so the SPA check may show a failure. Before enabling a host, backend checks DNS, TLS and HTTPS results from the last ten minutes.
 
-| 步骤 | 通过判据 |
+| Step | Acceptance criteria |
 | --- | --- |
-| 1. 初始主机 | 默认层指向 `api`、`pay`。经主接口提交 2.00 元 EPay 订单，在模拟器付款，核对通知、签名回跳、独立放币及余额。 |
-| 2. 双人启用 `api2` | 运营提交，两名已登记审批人依次签同一 `request_digest`。第一票后在 `api2` 建单仍得 HTTP 421。第二票执行后五秒内，同一请求在 `api2` 得 303 和 `pay` 链接。 |
-| 3. 单人排空 `pay` | 双批启用 `pay2` 并加入默认收银台分配。单人 drain 后，新链接指向 `pay2`，排空前的 `pay` 链接仍能付款并完成签名回跳。 |
-| 4. 单人停用 `pay` | 原链接的 API 返回 HTTP 200、业务码 410。用相同商户单号和参数重新提交，获取 `pay2` 的新令牌，平台订单 ID 与交易号均相同。 |
-| 5. 最后一个收银台 | 单人停用 `pay2` 须返回 HTTP 409，字符串错误码为 `INGRESS_DOMAIN_LAST_ACTIVE`。 |
-| 6. 应用专属接口 | 双批将 `api2` 设为专属，再分配给 V1 应用。该应用建单成功并有使用记录，另一已签名的 V2 应用在那里得到 421。有效分配与商户 bot 的 `/app` 均指向 `api2`。 |
-| 7. 专属接口停用 | 单人停用 `api2` 后，有效分配报告 `source=fallback`、`layer=default`，应用能在 `api` 建单，`/app` 显示该默认地址。 |
-| 8. 主机隔离 | 在池外主机建单得到 HTTP 421，在接口主机调用收银台 API 得到 HTTP 404。 |
+| 1. Initial hosts | The default layer points to `api` and `pay`. Submit a 2.00 CNY EPay order through the primary API, pay at the simulator and verify the notification, signed return, independent release and balances. |
+| 2. Enable `api2` with two approvals | Operations submits the request. Two registered approvers sign the same `request_digest` in order. After the first vote, creating an order on `api2` still returns HTTP 421. Within five seconds of execution after the second vote, the same request on `api2` returns 303 with a `pay` link. |
+| 3. Drain `pay` with one operator | Enable `pay2` with two approvals and add it to the default cashier allocation. After one operator drains `pay`, new links point to `pay2`. Links issued on `pay` before the drain still allow payment and a signed return. |
+| 4. Disable `pay` with one operator | The original link's API returns HTTP 200 with business code 410. Resubmitting the same merchant order number and parameters returns a fresh `pay2` token with the same platform order ID and trade number. |
+| 5. Last cashier | A single operator's attempt to disable `pay2` must return HTTP 409 with the string error code `INGRESS_DOMAIN_LAST_ACTIVE`. |
+| 6. Application-specific API | With two approvals, mark `api2` as exclusive, then assign it to the V1 application. The application creates an order with a usage record. A signed request from another V2 application gets 421 there. Both the effective allocation and the merchant bot's `/app` point to `api2`. |
+| 7. Disable the exclusive API | After one operator disables `api2`, the effective allocation reports `source=fallback` and `layer=default`. The application can create an order on `api`, and `/app` shows that default address. |
+| 8. Host isolation | Creating an order on a host outside the pool returns HTTP 421. Calling the cashier API on an API host returns HTTP 404. |
 
-成功后驱动恢复 `api`、`pay` 的默认权重，清除演示应用覆盖和 `api2` 的专属标记，两个备用域名保持停用。backend 保留审批历史与递增版本。再次执行使用新的订单号与命令键，中断后沿用当次断点。各主机在表中省略了相同后缀 `.aipay.test`。
+On success, the driver restores the default weights for `api` and `pay`, clears the demo application's override and the exclusive flag on `api2`, and leaves both alternate domains disabled. Backend keeps the approval history and increasing versions. A new run uses new order numbers and command keys. An interrupted run resumes from its checkpoints. The table omits the common host suffix `.aipay.test`.
 
-## 通道与金额
+## Channels and amounts
 
-| 模式与通道 | 模拟器账户 | 金额范围（分） | 场景及每单金额 |
+| Mode and channel | Simulator account | Range (minor units) | Scenarios and amount per order |
 |---|---|---:|---|
-| 网关 `epay_v1` | `epay-demo`，PID 1001 | 101–10000000 | main、duplicates、dispute、seller-offline、bot-notices、statement、archived-work、cancel，每单 2.00 元 |
-| 网关 `epay_v1` 测试上游（显式开通） | 运营者提供的测试商户 | 111 | epay-live，1.11 元，优先级 0 |
-| 网关 `sim_form_md5` | `md5-demo` | 1–100 | refund-insufficient、refund-before-release、refund-after-release、dispute-refund-before-release、dispute-refund-after-release、manual-refund、manual-refund-failure、late-payment，每单 1.00 元 |
+| Gateway `epay_v1` | `epay-demo`, PID 1001 | 101–10000000 | main, duplicates, dispute, seller-offline, bot-notices, statement, archived-work, cancel. Each order is 2.00 CNY. |
+| Gateway `epay_v1` test upstream (explicit setup) | Operator-supplied test merchant | 111 | epay-live, 1.11 CNY, priority 0 |
+| Gateway `sim_form_md5` | `md5-demo` | 1–100 | refund-insufficient, refund-before-release, refund-after-release, dispute-refund-before-release, dispute-refund-after-release, manual-refund, manual-refund-failure, late-payment. Each order is 1.00 CNY. |
 | Native gateway `epay_v1` | `epay-demo` | 101–10000000 | dispute-return, 2.00 per order |
 | Gateway `sim_form_md5` | `md5-demo` | 1–100 | dispute-return-paid, 1.00 per order |
 
-同一卖方使用同一支付方式，payment 按金额筛选候选通道。渠道定价、风控、核验账户各按通道双批，商户平台默认定价只开通一次。报告从 `payment_orders` 读取原单通道和金额，随后按实际账户设置单笔测试场景。payment 用 `AIPAY_PLUGIN_CALLBACK_URL=http://<backend>/callback/{channel_code}` 派发通知地址，EPay 用 GET 通知，form-md5 用 POST。退款单的收银与付款查询走原单通道。卖方提交人工退款凭证后，两名平台复核人使用 WebAuthn 签署当前版本。开发环境异议期为 10 秒，reconciliation 复核后签发 TradeRefundAuthorized，ledger 据此入账。
+The seller uses the same payment method across channels. Payment filters candidate channels by amount. Channel pricing, risk controls and verification accounts each require two approvals per channel. Default platform pricing for the merchant is provisioned once. The report reads the original channel and amount from `payment_orders`, then configures the individual test order at its actual account. Payment supplies the notification URL using `AIPAY_PLUGIN_CALLBACK_URL=http://<backend>/callback/{channel_code}`. EPay sends GET notifications and form-md5 sends POST. Refund checkout and payment queries use the original order's channel. After the seller submits manual refund evidence, two platform reviewers sign the current version with WebAuthn. The development objection window is 10 seconds. After review, reconciliation issues TradeRefundAuthorized and ledger posts it.
 
-Both EPay accounts use the same T. The driver reads `AIPAY_PLUGIN_INSTRUCTION_TTL` from payment.env or the Kubernetes payment-config, adds one hour and rounds up to whole seconds. The default of 10 minutes gives `"4200"`. EPay 的两笔 cancel 订单在商户关单前对各自的模拟器场景写入 `query_addtime_backdate_seconds=T+120`（默认 4320）。它只回拨查单应答的 `addtime`。插件在未付超时后返回 `closed`，上游收银页仍可付款。
+Both EPay accounts use the same T. The driver reads `AIPAY_PLUGIN_INSTRUCTION_TTL` from payment.env or the Kubernetes payment-config, adds one hour and rounds up to whole seconds. The default of 10 minutes gives `"4200"`. Before the merchant closes the two EPay cancel orders, the driver sets `query_addtime_backdate_seconds=T+120` (default 4320) on each order's simulator scenario. This backdates only `addtime` in the query response. The plugin returns `closed` after the unpaid timeout. The upstream cashier page still accepts payment.
 
-## EPay 测试上游联调
+## EPay test upstream integration
 
-网关栈先完成常规开通和商户 V1 应用的收款资格。运营者提供权限为 `0600` 的普通文件，每行一个 `KEY=VALUE`，分别填写 `EPAY_TEST_BASE_URL`（HTTPS 根地址）、`EPAY_TEST_PID`（无前导零的正整数）、`EPAY_TEST_KEY`（无空白和控制字符）。包的发布审批材料中，`epay_v1` 和 `epay_v1_verify` 的 `domains` 都须列出该主机名。
+Complete regular gateway stack setup and enable payment acceptance for the merchant V1 application. The operator supplies a regular file with mode `0600` and one `KEY=VALUE` per line for `EPAY_TEST_BASE_URL` (HTTPS root URL), `EPAY_TEST_PID` (positive integer without leading zeros) and `EPAY_TEST_KEY` (no whitespace or control characters). In the package release approval material, `domains` must list the hostname for both `epay_v1` and `epay_v1_verify`.
 
 ```sh
 export KAIVO_DEMO_EPAY_LIVE_FILE=/path/to/private/epay-test.env
@@ -74,31 +74,31 @@ python3 -B dev/native/stack.py demo setup epay-live
 python3 -B dev/native/stack.py demo run epay-live
 ```
 
-无参数 setup 只开通常规通道。显式 setup 为同一卖方新增「EPay 测试上游」，沿用已发布的两份插件。按 A136 ③，交易侧通过 payment 的 `StoreChannelCredentials` 密封 KEY，核验侧以 `operator-file/EPAY_TEST_KEY` 见证同一规范摘要，再独立密封。续跑时驱动重新读取文件，三项值须与首次开通一致。报告中的网关地址只展示主机名，PID 标为 `<configured>`。
+Setup without arguments provisions only regular channels. Explicit setup adds `EPay 测试上游` (EPay test upstream) for the same seller and reuses both published plugins. Under A136 ③, the trade side seals the KEY through payment's `StoreChannelCredentials`. The verification side witnesses the same canonical digest using `operator-file/EPAY_TEST_KEY`, then seals the KEY independently. On resume, the driver rereads the file. All three values must match the initial setup. The report shows only the hostname for the gateway address and marks the PID as `<configured>`.
 
-两条模拟器通道优先级为 1。测试上游只接 111 分，优先级为 0，payment 先选它。联调通过商户 V1 的 `/mapi.php` 下单，因为 backend 的 V2 应答签名不接受字段值中的原始 `&`，已作为 backend 问题另报。
+The two simulator channels have priority 1. The test upstream accepts only 111 minor units and has priority 0, so payment selects it first. The integration creates an order through merchant V1 at `/mapi.php` because backend's V2 response signing rejects raw `&` in field values. This has been reported separately as a backend issue.
 
 After a successful V1 create, the driver takes `payurl`, falling back to `qrcode`. It checks the bound channel account and prints the validated upstream link for the payer. If the backend returns a buyer cashier link, the driver reads the original upstream instruction from the payment order, as it does on resume. Links containing the operator KEY, including after URL decoding, are rejected. Reports and checkpoints retain the upstream origin and path, or `<origin>/c#<redacted>` for a buyer cashier link.
 
-真实上游的回调到不了本机，payment 对未付订单的主动查单间隔最长 10 分钟。付款后可能还要等约 10 分钟才能确认，驱动每 15 秒检查一次账本付款时间。`AIPAY_DEMO_EPAY_LIVE_CLIENT_IP` 默认 `127.0.0.1`，可设为有效 IP。`AIPAY_DEMO_EPAY_LIVE_WAIT` 默认 `30m`，超时报告“未付款”。重跑同一命令可继续等待原单。
+Callbacks from the real upstream cannot reach the native stack. Payment polls unpaid orders at intervals of up to 10 minutes, so confirmation can take about 10 minutes after payment. The driver checks the payment time in the ledger every 15 seconds. `AIPAY_DEMO_EPAY_LIVE_CLIENT_IP` defaults to `127.0.0.1` and can be set to a valid IP. `AIPAY_DEMO_EPAY_LIVE_WAIT` defaults to `30m`. On timeout, the report shows `未付款` (unpaid). Rerun the same command to keep waiting for the original order.
 
-放币和网关取证完成后，风控账号读取测试通道的当前版本，通过平台 `emergency-disable` 停止新派单。付款失败或中途放弃时，运行 `python3 -B dev/native/stack.py demo setup epay-live-off` 可单独停用，已停用时跳过。停用不关单、不退款。凭据仍留在本机交易网关和核验网关的数据库中，随本机栈删除。
+After release and collection of gateway evidence, the risk account reads the test channel's current version and stops new assignments through the platform's `emergency-disable`. If payment fails or the run is abandoned, run `python3 -B dev/native/stack.py demo setup epay-live-off` to disable the channel separately. The command skips an already disabled channel. Disabling the channel neither closes orders nor issues refunds. Credentials stay in the native trade and verification gateway databases until the native stack is deleted.
 
-## 开通清单
+## Setup checklist
 
-| 操作 | 入口及成功条件 | 当前状态 |
+| Operation | Entry point and success criteria | Current status |
 |---|---|---|
-| 初始管理员 | IAM 属主 `bootstrap` 封存同一份声明，通过安全邮件及平台 `auth/password/reset` 设置各自密码。两人分别登录、注册 ES256 凭据、重新登录并完成挑战 | 待验证机 |
-| 邀请人员 | 管理员 1 在平台 `invitations/platform-staff` 邀请两名审批人和审核、运营、风控人员各一名。受保护邀请由管理员 2 批准。每人用自己的邮件令牌接受邀请，注册 WebAuthn 并登录 | 待验证机 |
-| 登记审批人 | payment `approvers register`；reconciliation `registry approvers/dispute-approvers register`。争议登记使用 payment 返回的 key ID 和同一自然人。重试先 list 并核对指纹 | 待验证机 |
+| Initial administrators | The IAM owner uses `bootstrap` to seal the same declaration. Each administrator sets a password through secure email and the platform's `auth/password/reset`, logs in, registers an ES256 credential, logs in again and completes the challenge. | Pending validation host run |
+| Staff invitations | Administrator 1 uses the platform's `invitations/platform-staff` to invite two approvers, one reviewer, one operations staff member and one risk officer. Administrator 2 approves protected invitations. Each person accepts using their own email token, registers WebAuthn and signs in. | Pending validation host run |
+| Approver registration | Run payment `approvers register` and reconciliation `registry approvers/dispute-approvers register`. Dispute registration uses the key ID returned by payment and the same individual. On retry, list existing registrations first and check the fingerprint. | Pending validation host run |
 | Packaging | Build the four Rust ABI v3 packages and verify each digest before upload. | Pending validation |
-| 卖方 | Telegram 私聊 `/start` 注册，`/balance` 取账户 ID，按账户 ID 和 Telegram 用户 ID 只读核对 `iam_telegram_bindings.user_id`。将六项声明持久化后执行 IAM 属主 `sellers activate`。管理员邀请同一账户和邮箱，卖方接受邀请、绑定 TOTP 并登录。指定已登记账户时用 `sellers list` 核对 | 待验证机 |
-| 钱包与预存 | `deposits-on` 为实际卖方生成绑定，ledger `wallets register` 开立 collection_wallet。normal、replay、延后原回执的第三块样本，逐笔核对卖方门户与钱包 | 待验证机 |
-| 双域发布 | 运营分别在平台 `plugins`、`verification/plugins` 上传，两名登记审批人各自签署属主生成的规范材料。核对实际提交人的 `requested_by`、材料摘要、两份签署记录和最终状态 | 待验证机 |
-| 通道 | 运营申请支付方式、卖方通道、两侧定价和插件启用。风控人员通过 `risk-policies/requests` 提交 20 秒持有期的策略。两名审批人分别签署各项申请，定价和风控生效后再双批启用通道 | 待验证机 |
-| 独立核验 | 核对 form-md5 独立查询密钥或 EPay 同钥例外，属主 `registry attestations register` 见证后，运营在 `verification/credentials` 密封凭据，提请双批 `verification/accounts` 和 `verification/enables` | 待验证机 |
-| 商户 | 私聊 /start、/totp → 浏览器 GET/POST 绑定页 → /balance、/business_create、/app_create。V1 配回环 CIDR，/key_generate 首次交付并观察相同消息 ID 的 deleteMessage。另建 V2 应用并上传商户公钥，用于关单和退款 | 待验证机 |
-| 收款资格 | /access_apply、逐提示 /access_next、/access_submit。审核员在平台读取 revision 及材料哈希后提交 reviews，商户按 /access 返回的版本 /access_enable | 待验证机 |
+| Seller | Register in a private Telegram chat with `/start` and get the account ID with `/balance`. Use the account ID and Telegram user ID to verify `iam_telegram_bindings.user_id` in a read-only query. Persist the six declarations and run the IAM owner's `sellers activate`. An administrator invites the same account and email. The seller accepts, binds TOTP and signs in. For an existing registered account, verify it with `sellers list`. | Pending validation host run |
+| Wallet and deposits | `deposits-on` generates bindings for the actual seller. Ledger's `wallets register` opens collection_wallet. Check the seller portal and wallet after each sample, including normal, replay and the block-three sample with a delayed original receipt. | Pending validation host run |
+| Publication in both domains | Operations uploads to the platform's `plugins` and `verification/plugins` separately. Two registered approvers each sign the canonical material generated by the owner. Check the actual submitter's `requested_by`, the material digest, both signature records and the final status. | Pending validation host run |
+| Channel | Operations requests a payment method, seller channel, pricing for both sides and plugin enablement. The risk officer submits a policy with a 20-second hold through `risk-policies/requests`. Two approvers sign each request separately. After pricing and the risk policy take effect, enable the channel with two approvals. | Pending validation host run |
+| Independent verification | Check the independent form-md5 query key or the EPay shared-key exception. After the owner witnesses it through `registry attestations register`, operations seals the credentials at `verification/credentials` and requests two approvals for `verification/accounts` and `verification/enables`. | Pending validation host run |
+| Merchant | In private chat, run /start and /totp, use GET/POST on the browser binding page, then run /balance, /business_create and /app_create. Configure a loopback CIDR for V1. Use /key_generate for first delivery and check deleteMessage for the same message ID. Create a separate V2 application and upload the merchant public key for order closing and refunds. | Pending validation host run |
+| Payment acceptance | Run /access_apply, follow each prompt with /access_next, then run /access_submit. The reviewer reads the revision and material hash on the platform before submitting reviews. The merchant runs /access_enable with the version returned by /access. | Pending validation host run |
 
 ## Buyer cashier
 
@@ -106,22 +106,22 @@ Run `python3 -B dev/native/stack.py demo run cashier-submit` after setup with a 
 
 The driver polls the backend public listener for up to 60 seconds, then pays at the simulator link obtained from `/go` or the desktop QR instruction. It checks that the unpaid view withholds a ready return, an invalid token gets envelope code 400, and a cross-origin action redirects to the tokenless cashier page. After payment it checks the merchant notification and the signed `/return` query against the order. V1 uses the merchant MD5 key and V2 uses the platform RSA public key. Each order must reach `RELEASED` with the expected balance changes before the scenario completes.
 
-## 资金场景清单
+## Funds scenario checklist
 
 Both K scenarios require the native stack with trade and verification gateways, payment at schema version 24 or later, and the simulator test control token. Set `AIPAY_ENVIRONMENT=development` on payment for `k-ledger-cancel-event` so its owner can run `dev archive-work`.
 
-本表按 UG-7 配置验收。切换前的运行结果见 [验证机历史记录](README.md#验证机记录)。
+This table uses the UG-7 configuration for validation. For runs before the switch, see the [historical validation records](README.md#validation-records).
 
-每个担保样本取余额基线前都会等待卖方和商户的在途持有归零，上一场景遗留的风控持有会先自然放币。若 2 分钟内仍未归零，驱动会停止，并在报告中列出非零余额、待释放笔数和卖方冻结订单。
+Before recording `余额基线` (balance baseline) for each escrow sample, the driver waits for in-flight holds on both the seller and merchant to reach zero. Any risk hold from the previous scenario first reaches its normal release. If holds are still outstanding after 2 minutes, the driver stops and lists nonzero balances, the count awaiting release and the seller's orders with holds in the report.
 
-| 场景 | 真实操作与验收条件 | 当前状态 |
+| Scenario | Operations and acceptance criteria | Current status |
 |---|---|---|
 | cashier-submit | V1 and V2 buyer cashier submits, signed returns and escrow release via the EPay simulator. | Pending native run |
-| epay-live | 浏览器支付 1.11 元，核对网关建单和查单记录、独立 paid 观测、放币授权及余额，最后停用测试通道。 | 待验证机 |
-| main | V1 /mapi.php 下单。卖方门户冻结 Q 后显示模拟收银页，HTTPS POST 付款，模拟器向 backend 回调。payment 主动查单产生 OrderPaid，商户验签并回 success。风险到期后 reconciliation 独立查单、签授权，ledger 放币。卖方减少 Q，商户增加 N，三项费用合计增加 F，Q=N+F | 2026-11-26 本机 mTLS 栈在 EPay 通过 |
-| cancel | V2 /api/pay/create、/api/pay/close。两笔独立订单，首次需两条间隔至少五秒的 closed/unpaid 才归还 Q。EPay 查 payment 跳过关单审计、超时推定完成码和取消核验请求。在首条核验后收银付款，要求其后观察到 paid 且没有取消授权。payment 可能先于独立复查查到付款并转入放币核验，所以这条 paid 记在取消或放币核验下都算，再等待放币，按该单基线核对卖方 −Q、商户 +N、三项费用 +F | 2026-11-26 本机 mTLS 栈在 EPay 通过（迟付步骤在断言修正后续跑，沿用原样本证据） |
-| a144-not-sent | 本机 EPay 监听暂停 3 秒。用派单许可审计 ID 核对首次建单的 transport_connect、零请求和重试成功记录，从平台原单取付款指令，验签商户通知并核对放币余额 | 待本机运行 |
-| a144-not-found | 本机模拟器丢失一次已发送的建单。查单缺单期间原担保仍为 RESERVED。开发属主回拨后核对系统关单原因、取消请求的 protobuf basis、间隔至少 5 秒的两次 not_found_unpaid 及取消授权，最后核对原单、冻结与余额 | 待本机运行 |
+| epay-live | Pay 1.11 CNY in the browser. Check gateway create and query records, the independent paid observation, release authorization and balances. Then disable the test channel. | Pending validation host run |
+| main | Create a V1 order at /mapi.php. After the seller portal shows a hold of Q, open the simulated cashier page and pay via HTTPS POST. The simulator calls back to backend. Payment's active query produces OrderPaid. The merchant verifies the signature and returns success. When the risk hold expires, reconciliation independently queries the order and signs the authorization. Ledger releases the funds. The seller loses Q, the merchant gains N, and the three fees increase by F in total, with Q=N+F. | Passed on EPay on the native mTLS stack on 2026-11-26 |
+| cancel | Use V2 /api/pay/create and /api/pay/close on two separate orders. The first requires two closed/unpaid observations at least five seconds apart before returning Q. For EPay, check payment's `关单审计` (order close audit) for the skipped close, the timeout-based completion code and `取消核验请求` (cancellation verification request). Pay at the cashier after the first observation. Require a later paid observation and no `取消授权` (cancellation authorization). Payment may detect payment before the independent recheck and switch to release verification, so a paid observation under either cancellation or release verification counts. Wait for release and check seller −Q, merchant +N and three fees totaling +F against that order's baseline. | Passed on EPay on the native mTLS stack on 2026-11-26 (the late-payment step resumed after an assertion fix, using the original sample's evidence) |
+| a144-not-sent | Pause the native EPay listener for 3 seconds. Use the dispatch grant audit ID to verify transport_connect on the first create, zero requests sent and a successful retry. Get the payment instruction from the original platform order, verify the merchant notification signature and check release balances. | Pending native run |
+| a144-not-found | The native simulator loses one transmitted create. The original escrow stays RESERVED while queries report the missing order. After the development owner backdates the create, check the system close reason, the cancellation request's protobuf basis, two not_found_unpaid observations at least 5 seconds apart and the cancellation authorization. Finally, check the original order, hold and balances. | Pending native run |
 | a145-never-sent | Pause the native simulator for 60 seconds. Force-close an unsent EPay order in retry_create, count eligibility retries, and check zero transmitted creates, two not_found_unpaid observations, and the returned escrow. | Pending native run |
 | a145-stale-binding | Temporarily rebind the EPay trade account to epay_v1 0.3.1. Check payment's rejected query, independent verification by epay_v1_verify ≥ 0.3.0, cancellation, and unarchived order work. Restore the newest published trade version with two approvals, including on failure. | Pending native run |
 | a145-unpaid-before-t | Lose one create and shift the instruction TTL. Verify that both signatures precede the unpaid timeout, then trace the two not_found_unpaid observations to cancellation and the seller balance. | Pending native run |
@@ -133,46 +133,46 @@ Both K scenarios require the native stack with trade and verification gateways, 
 | dispute-return-paid | With payment migration 000025, pay a form-md5 order and register a pre-release dispute. Refuse return to the seller with HTTP 200, business code 409 and `DISPUTE_RULING_OUTCOME_NOT_ALLOWED`. Check zero ruling requests, the same ledger version and DISPUTED. Approve the refund with two signatures, review seller evidence with two reviewers and wait out the objection window. Match the independent refund authorization to the single REFUNDED posting and check seller +Q with unchanged merchant and fee balances. | Pending native run |
 | ledger-adjustment | Verify a two-approver seller credit, its evidence download, a linked reversal and rollback on insufficient balance. Compare the paged history with the executed requests. | Pending native run |
 | ledger-approvals-inbox | Verify access, pending pagination and the four typed ledger approvals during a read-only episode. Restore normal mode and check that executed requests leave the inbox. | Pending native run |
-| refund-insufficient | 已放币原单需由商户独立支用到可用余额低于 N。验签 V2 拒绝，核对 payment 的预留拒绝审计与 stopped/RESERVING、零退款预留、零卖方凭证、零上游退款调用。账本仍为 RELEASED，分录序号不变 | 待验证机 |
-| settle-refunds | 按演示卖方扫描已有人工退款，续办凭证与双人审批，核对 reconciliation 授权、ledger 核销和卖方余额。可处理旧场景留下的订单，无需原模拟器记录 | 待验证机 |
-| refund-before-release | 商户 V2 全额退款返回已签名的受理回执及退款号。卖方提交凭证、平台双签，等待异议期结束和独立授权。核对 PRE_RELEASE 占用 Q、REFUNDED、原余额及 V2 退款终态查询 | 待验证机 |
-| refund-after-release | 先按锁定报价核对放币，商户 V2 再申请人工退款。核对 POST_RELEASE 预留 N，独立授权后卖方、商户和三项费用恢复下单前余额。商户查询终态时核对退款号与原金额 | 待验证机 |
-| manual-refund | 放币后运营经 WebAuthn 再认证发起全额退款。卖方以 TOTP 提交 v1，平台复核人驳回后卖方提交 v2。检查卖方监听对平台复核读取及批准接口均返回 404。两人签署 v2，异议期后独立核销，商户 −N、三项费用逐项冲回、卖方 +Q，并核对卖方待办与商户成功通知事件 | 待验证机 |
-| manual-refund-failure | 放币前运营发起退款，预留原担保 Q。风控申请判定失败，另两人批准。用 RefundFailed v2、人工复核记录及授权核对 ledger 恢复 RESERVED，payment 订单回到 RISK_HELD。随后核对正常放币的授权、分录与余额 | 待验证机 |
-| late-payment | 在原 form-md5 订单设置 late_payment，等待 ledger 退回担保及 payment 订单 CANCELLED 后，使用原收银链接付款。迟付记录的摘要须匹配主动查单。卖方举证、两人批准后立即 CLOSED。订单仍为 CANCELLED，账本版本、分录、余额及取消授权保持一致 | 待验证机 |
-| dispute | 运营登记原单和商户 /order 证据，卖方在本人门户追加原单证据。风控人员提交放给原收款人的裁决，两名审批人签署，等待 reconciliation 复核与 ledger 落账 | 2026-11-26 本机 mTLS 栈在 EPay 通过 |
-| dispute-refund-before-release | 已付款、未放币时登记争议，双方举证后双批退款。A118 将 DISPUTED 原子交接为 PRE_RELEASE 预留 Q。卖方凭证双签、异议期届满，reconciliation 独立授权后 ledger 只核销一次，卖方恢复 Q，商户与费用余额不变 | 待验证机 |
-| dispute-refund-after-release | 放币后通过平台登记争议，核对原收款账户按争议 ID 从可用冻结 N 到 user_risk_held。双方举证、双批退款后，A119 将冻结转为 POST_RELEASE 预留 N。卖方举证和平台双签后由 reconciliation 独立授权。核销时冲回三项费用 F、卖方恢复 Q，原冻结与退款预留均结清 | 待验证机 |
-| duplicates | 原单三份相同回调，待放币核对一次资金效果。另让两个真实 ledger 拉取器读取同一 collection 签名信封，核对完整字节摘要、游标冲突和唯一分录。另一笔单暂缓 ledger 拉取 matches，真实授权签发后由运营登记争议，再恢复拉取，要求原授权因旧版本隔离。风控人员以当前版本提交裁决，两名审批人签署，只有新授权可入账 | 2026-11-26 EPay 三份回调与放币通过；双 ledger 拉取步骤因 PostgreSQL 连接上限失败，待重跑 |
-| seller-offline | 卖方 TOTP 再认证后切换本单通道。两端意愿版本各加一，平台 control_version 保持原值；下线期间新单收到签名拒绝，原已付款订单仍放币，上线后另一下单成功 | 2026-11-26 本机 mTLS 栈在 EPay 通过 |
-| bot-notices | 用新单触发已收款、资金已可用。按事件 ID 和序号核对 backend 的 sent 投递，按两个单号及法币/USDT 金额核对私聊和群的四个消息 ID，并检查开通审核投递 | 2026-11-26 本机 mTLS 栈在 EPay 通过 |
-| statement | 私聊列业务日并收 zip，核对说明、发布公钥、清单签名、三个文件摘要及 CSV/JSON 与当日分录。已绑定群两条命令均引导私聊 | 未纳入 UG-7 验收：ledger 按 UTC+8 自然日出文件，新栈当天无法发布；与上游通道无关，2026-11-24 在 form-md5 通过 |
-| archived-work | Set `api_fault=malformed` on the EPay order to keep returning an unknown query result. Send `PUT` with `{}` to restore normal responses. 平台运维从归档清单选中原任务。WebAuthn 再认证后恢复，按操作人、版本、原次数、原因和 worker 重新领取记录验收 | 未纳入 UG-7 验收：等待时间来自 payment 重试退避（约 2.5 小时），与上游通道无关；EPay 截断应答判为 unknown 已按源码核对，2026-11-24 在 form-md5 通过 |
+| refund-insufficient | After release, the merchant must independently spend funds until its available balance is below N. Verify the signature on the V2 rejection. Check payment's reservation denial audit and stopped/RESERVING state, zero refund reservations, zero seller evidence submissions and zero `上游退款调用` (upstream refund calls). The ledger stays RELEASED with the same posting sequence. | Pending validation host run |
+| settle-refunds | Scan the demo seller's existing manual refunds. Resume evidence submission and two-person approval. Check reconciliation authorization, ledger settlement and the seller's balance. This can finish orders from older scenarios without their original simulator records. | Pending validation host run |
+| refund-before-release | A merchant V2 full refund returns a signed acceptance receipt and refund number. The seller submits evidence and the platform obtains two signatures. Wait for the objection window to close and for independent authorization. Check the PRE_RELEASE reservation of Q, REFUNDED, the original balances and the final V2 refund query. | Pending validation host run |
+| refund-after-release | Verify release against the locked quote, then request a manual refund through merchant V2. Check the POST_RELEASE reservation of N. After independent authorization, the seller, merchant and three fee balances must return to their pre-order values. Check the refund number and original amount in the merchant's final status query. | Pending validation host run |
+| manual-refund | After release, operations reauthenticates with WebAuthn and initiates a full refund. The seller submits v1 evidence using TOTP. A platform reviewer rejects it and the seller submits v2. Check that both the platform review read and approval endpoints return 404 on the seller listener. Two people sign v2. After the objection window, verify independent settlement, merchant −N, each of the three fee reversals and seller +Q. Check the seller's work item and the merchant's success notification event. | Pending validation host run |
+| manual-refund-failure | Operations initiates a refund before release, reserving the original escrow Q. The risk officer requests a failure determination and two other people approve. Use RefundFailed v2, the manual review record and the authorization to verify that ledger restores RESERVED and the payment order returns to RISK_HELD. Then check the authorization, posting and balances for normal release. | Pending validation host run |
+| late-payment | Set late_payment on the original form-md5 order. Wait for ledger to return escrow and the payment order to reach CANCELLED, then pay through the original cashier link. The late-payment record's digest must match the active query. After the seller submits evidence and two people approve, the case becomes CLOSED immediately. The order stays CANCELLED. The ledger version, postings, balances and cancellation authorization stay consistent. | Pending validation host run |
+| dispute | Operations registers the original order and the merchant's /order evidence. The seller adds evidence for that order through their own portal. The risk officer submits a ruling to release funds to the original recipient. Two approvers sign. Wait for reconciliation review and ledger posting. | Passed on EPay on the native mTLS stack on 2026-11-26 |
+| dispute-refund-before-release | Register a dispute after payment and before release. Both parties submit evidence and two approvers approve the refund. A118 atomically transfers DISPUTED escrow to a PRE_RELEASE reservation of Q. After two signatures on the seller's evidence and the end of the objection window, reconciliation independently authorizes the refund and ledger settles it exactly once. The seller recovers Q and merchant and fee balances stay the same. | Pending validation host run |
+| dispute-refund-after-release | Register a dispute through the platform after release. Check that N moves from the original recipient's available balance to user_risk_held under the dispute ID. After both parties submit evidence and two approvers approve the refund, A119 converts the hold to a POST_RELEASE reservation of N. The seller submits refund evidence and the platform obtains two signatures before reconciliation independently authorizes settlement. Settlement reverses the three fees totaling F, returns Q to the seller and clears both the original hold and the refund reservation. | Pending validation host run |
+| duplicates | Send three identical callbacks for the original order. Wait for release and check for a single balance change. Have two real ledger pullers read the same signed collection envelope. Check the digest of the full bytes, the cursor conflict and a single posting. For a separate order, pause ledger's matches pull. After the real authorization is issued, operations registers a dispute, then pulling resumes. The stale authorization must be quarantined. The risk officer submits a ruling against the current version and two approvers sign it. Only the new authorization can post. | Three EPay callbacks and release passed on 2026-11-26. The two-puller step hit the PostgreSQL connection limit and still needs a rerun. |
+| seller-offline | The seller reauthenticates with TOTP and toggles this order's channel. The seller online-state version increases by one on each side and the platform control_version stays the same. A new order gets a signed rejection while the channel is offline. The original paid order still releases. A new order succeeds after the channel goes online. | Passed on EPay on the native mTLS stack on 2026-11-26 |
+| bot-notices | Trigger `已收款` (payment received) and `资金已可用` (funds available) with a new order. Match backend's sent deliveries by event ID and sequence. Use both order numbers and the fiat/USDT amounts to verify the four private and group message IDs. Check delivery of the setup review result. | Passed on EPay on the native mTLS stack on 2026-11-26 |
+| statement | List business dates in private chat and receive a zip. Check its description, published public key, manifest signature, the three file digests and CSV/JSON against that day's journal entries. Both commands in the bound group direct users to private chat. | Outside UG-7 validation. Ledger publishes files by UTC+8 calendar day, so a new stack cannot publish on its first day. Independent of the upstream channel. Passed on form-md5 on 2026-11-24. |
+| archived-work | Set `api_fault=malformed` on the EPay order to keep returning an unknown query result. Send `PUT` with `{}` to restore normal responses. Platform operations selects the original task from the archive and restores it after WebAuthn reauthentication. Check the operator, version, original attempt count, reason and worker reclaim record. | Outside UG-7 validation. The wait comes from payment retry backoff (about 2.5 hours) and is independent of the upstream channel. Source review confirmed that a truncated EPay response is classified as unknown. Passed on form-md5 on 2026-11-24. |
 
-## 第 11 轮运行条件
+## Round 11 run requirements
 
-- 驱动会按 IAM 的每用户注册限速自动给 `/start` 排队，连续运行多个场景时可能需要等待几分钟。
-- 按 README 升级后重启新版 `demo serve`。报表附件按 SHA-256 保存在私有 `demo/documents/`，用于解压收到的原始字节。`messages.json` 与报告记录文件名、大小、摘要和说明。
-- `seller-offline` 在收银前取得绑定下线命令的 TOTP 证明，随后用两端的 `seller_online_changed_at`、ledger 的付款时间与放币分录核对先后。场景中断时原通道可能仍处于下线状态；继续运行同名场景会沿用原命令、订单和版本。
-- `bot-notices` 与 `statement` 单独运行时都会核对 IAM 中的实际群绑定。尚未绑定时，先在群内发 `/bind_group`，再由商户本人私聊确认。
-- `archived-work` 会邀请平台 SRE。EPay 首次失败查询取报告 `首次查单失败[0].occurred_at`。已排定的 pending 查单最多间隔 10 分钟，随后才开始失败退避。payment 默认 11 次尝试，十次退避合计约 2 小时 25 分钟。驱动默认最多等 3 小时，可用 `AIPAY_DEMO_ARCHIVE_WAIT=0s python3 -B dev/native/stack.py demo run archived-work` 创建样本并立即检查。若本单尚未归档，报告以“缺样本”结束，列出次数和下次可领取时间；保持 worker、模拟上游和模拟 Bot API 运行，稍后重跑。分页时只恢复本场景的订单任务。
-- `statement` 优先选择最近的已发布商户文件。没有可结算的商户分录时先完成一笔新担保收款；当天分录等 UTC+8 零点后由 ledger 发布，任务每 2 秒检查。旧版本已成功日结但没有文件的日期不会自动补发。等待中可中断并重跑。报告中的 `matched_journal_lines` 是对账当天全部匹配分录的行数。
+- The driver automatically queues `/start` according to IAM's per-user registration rate limit. Consecutive scenarios may need to wait several minutes.
+- After upgrading as described in the README, restart the updated `demo serve`. Statement attachments are stored by SHA-256 in the private `demo/documents/` directory so the original received bytes can be unzipped. `messages.json` and the report record the filename, size, digest and description.
+- Before checkout, `seller-offline` obtains a TOTP assertion bound to the offline command. It then checks the order of events using `seller_online_changed_at` on both sides, ledger's payment time and the release posting. An interrupted scenario may leave the original channel offline. Resume the same scenario to reuse the original command, order and version.
+- Standalone runs of `bot-notices` and `statement` both check the actual group binding in IAM. If no group is bound, send `/bind_group` in the group first. The merchant then confirms in private chat.
+- `archived-work` invites a platform SRE. The first failed EPay query time comes from `首次查单失败[0].occurred_at` (first failed order query timestamp) in the report. Scheduled pending queries can be up to 10 minutes apart before failure backoff begins. Payment defaults to 11 attempts. The ten backoff intervals total about 2 hours 25 minutes. The driver waits up to 3 hours by default. Use `AIPAY_DEMO_ARCHIVE_WAIT=0s python3 -B dev/native/stack.py demo run archived-work` to create a sample and check immediately. If the order is not yet archived, the report ends with `缺样本` (missing sample) and lists the attempt count and next eligible claim time. Keep the worker, simulated upstream and mock Bot API running and rerun later. When paging through results, the driver restores only this scenario's order task.
+- `statement` prefers the most recent published merchant file. If there are no merchant entries eligible for settlement, complete a new escrow payment first. Ledger publishes that day's entries after midnight UTC+8. The task checks every 2 seconds. Files are not automatically backfilled for dates that closed successfully under an older version without producing a file. You can interrupt the wait and rerun. In the report, `matched_journal_lines` counts all matching journal lines for the statement day.
 
-## 报告和取证
+## Reports and evidence
 
-- 报告记录真实步骤、入口、HTTP 状态、backend 业务码或协议错误、请求关联 ID、各步骤的余额和证据。错误时查状态目录 `logs/<服务>/process.log` 和 `logs/<服务>/runtime.log`。认证材料和模拟器收银令牌只进入私有状态。
-- 商户本人通过 bot /balance、/orders、/order 取证，卖方通过 `accounts/{seller_account_id}/balance`、`holds?order_id=…` 和订单详情取证。平台订单快照提供原收款账户和锁定报价 Q/N/F。商户主动退款场景使用签名的 V2 退款查询。
-- 服务缺少对外读模型的证据在显式 PostgreSQL READ ONLY 事务中读取。payment_outbox 给出事件类型、ID 与 sequence。reconciliation_verification_evidence、reconciliation_authorizations、reconciliation_outbox 给出独立查单、签发时刻及 sequence。ledger_trade_authorizations、ledger_trade_refunds、ledger_trade_reservations 给出执行版本、预留与释放分录。ledger_balances 汇总原三项平台费用；预存另查 ledger_inbox、ledger_trade_deposits 和 ledger_trade_unmatched_receipts。IAM 封存摘要仅用于恢复同一次开通仪式。
-- 人工退款以卖方凭证版本、平台审批 ID 和请求摘要为起点。报告核对 `reconciliation_manual_refund_resolutions` 的 authorized 记录、授权 ID 和账本核销分录。争议场景另核对裁决批准与退款成功事件，验证唯一核销来自签名授权，再按预留序号核对原冻结和退款预留的结清。
-- 运行已有本机栈时，停机后执行 `python3 -B dev/native/stack.py demo-config`，构建包含人工退款的工作区并迁移。预发运行同组场景时也需将 payment 异议期和 reconciliation 下限配置为 10 秒，并启用退款通知。旧自动退款场景与本轮人工场景使用独立的订单及审批断点，沿用同一套开户资料。已有未结人工退款时先运行 `stack demo run settle-refunds`，再开始新的余额基线。串行执行余额场景，避免其他订单改变基线。
-- 每份争议退款报告附有可能影响执行的服务端源码位置和判断依据。放币后登记若返回 404、405 或 501，场景在平台入口以“缺入口”结束。404 也可能表示属主找不到原单，409 可能来自控制版本冲突，需结合报告里的订单状态、版本和请求 ID 定位。
-- 2026-11-20 原有场景的实测结果见[验证机记录](README.md#2026-11-20-阶段-2-演示验收)。两个争议退款场景 2026-11-22 通过，第 11 轮各场景 2026-11-24 的结果见[验证机记录](README.md#2026-11-24-第-11-轮演示验收)。
+- The report records actual steps, entry points, HTTP status, backend business codes or protocol errors, request correlation IDs, balances and evidence at each step. On error, check `logs/<service>/process.log` and `logs/<service>/runtime.log` in the state directory. Authentication material and simulator cashier tokens go only into private state.
+- The merchant collects evidence through the bot's /balance, /orders and /order. The seller uses `accounts/{seller_account_id}/balance`, `holds?order_id=…` and order details. The platform order snapshot supplies the original recipient account and locked quote Q/N/F. Merchant-initiated refund scenarios use a signed V2 refund query.
+- When a service has no external read model for the required evidence, read it in an explicit PostgreSQL READ ONLY transaction. payment_outbox supplies the event type, ID and sequence. reconciliation_verification_evidence, reconciliation_authorizations and reconciliation_outbox supply the independent query, issuance time and sequence. ledger_trade_authorizations, ledger_trade_refunds and ledger_trade_reservations supply the execution version, reservations and release postings. ledger_balances totals the three original platform fees. For deposits, also query ledger_inbox, ledger_trade_deposits and ledger_trade_unmatched_receipts. The sealed IAM digest is used only to resume the same provisioning ceremony.
+- For manual refunds, start with the seller evidence version, platform approval ID and request digest. The report checks the authorized record in `reconciliation_manual_refund_resolutions`, the authorization ID and the ledger settlement posting. Dispute scenarios also check ruling approval and refund success events, verify that the single settlement came from the signed authorization, then use the reservation sequence to verify that both the original hold and the refund reservation cleared.
+- For an existing native stack, stop it, run `python3 -B dev/native/stack.py demo-config`, build the workspace containing manual refunds and run migrations. For the same scenarios in staging, also set payment's objection window and reconciliation's minimum to 10 seconds and enable refund notifications. The older automatic refund scenarios and this round's manual scenarios use separate order and approval checkpoints and share the same account setup. If any manual refunds remain open, run `stack demo run settle-refunds` before recording a new `余额基线`. Run balance scenarios serially so other orders do not change the baseline.
+- Each dispute refund report includes server source locations and the criteria that may affect execution. If post-release registration returns 404, 405 or 501, the scenario ends at the platform endpoint with `缺入口` (missing endpoint). A 404 can also mean the owner could not find the original order. A 409 can indicate a control version conflict. Use the order status, version and request ID in the report to diagnose it.
+- See the [validation record](README.md#2026-11-20-phase-2-demo-validation) for the original scenarios run on 2026-11-20. Both dispute refund scenarios passed on 2026-11-22. See the [validation record](README.md#2026-11-24-round-11-demo-validation) for the round 11 results from 2026-11-24.
 
-## 卖方预存验收
+## Seller deposit validation
 
-在 `prepare` 后先运行 `refresh-market`，再用 `demo setup seller` 生成数据集和开立 collection_wallet。创世块取生成时刻，随后每块默认增加 3 秒。回执确认时间取所属区块时间，重启或复用已有数据集时保持原值。
+After `prepare`, run `refresh-market` first, then use `demo setup seller` to generate the dataset and open collection_wallet. The genesis block uses the generation time. Each subsequent block advances by 3 seconds by default. Receipt confirmation uses the time of the corresponding block and keeps that value when restarting or reusing an existing dataset.
 
-驱动在发布 normal 和 unfinalized 前，通过 ledger 的只读事务核对 USDT/USD 汇率，成功时把版本、观测时间和汇率记入报告。人工发布时可将 `deposits/scenario.json` 中对应回执的 `confirmed_at` 传给 psql 的同名变量，以下查询须返回一行。
+Before publishing normal or unfinalized, the driver checks the USDT/USD rate in a read-only ledger transaction. On success, it records the version, observation time and rate in the report. When publishing manually, pass the corresponding receipt's `confirmed_at` from `deposits/scenario.json` to the psql variable of the same name. The following query must return one row.
 
 ```sql
 SELECT version, observed_at, rate FROM ledger_usd_rates
@@ -180,9 +180,9 @@ WHERE asset = 'USDT' AND observed_at <= :'confirmed_at'::timestamptz
 ORDER BY observed_at DESC, created_at DESC, version DESC LIMIT 1;
 ```
 
-无记录时先确认 ledger 已加载 `AIPAY_LEDGER_DEV_USD_RATES_FILE`。如果旧数据集的回执早于首条观测，新分钟的汇率无法覆盖它。已被隔离的链上转账即使重放也不会入账。要重新验收完整演示，请保留原栈取证，使用新的隔离栈，先刷新汇率，再生成数据集并发布新转账。
+If the query returns no rows, first check that ledger loaded `AIPAY_LEDGER_DEV_USD_RATES_FILE`. If an older dataset's receipt predates the first observation, a rate from a later minute cannot cover it. A quarantined on-chain transfer will not post even on replay. To repeat full demo validation, preserve the original stack for evidence. Use a new isolated stack, refresh rates first, then generate the dataset and publish new transfers.
 
-**余额快照。** 使用 ledger 属主的只读连接，给 psql 变量 `wallet` 和 `seller` 传入上述编码和卖方 UUID。在发布前、原回执后、核实后、重放后各执行一次，保留三项结果。钱包的 registered 必须为 true。另记录 collection 的 head、两个消费者的 inbox 状态和入账分录序号。
+**Balance snapshots.** Use the ledger owner's read-only connection and pass the wallet code above and the seller UUID as the psql variables `wallet` and `seller`. Run the query before publication, after the original receipt, after verification and after replay. Keep all three results for each snapshot. The wallet's registered value must be true. Also record the collection head, both consumers' inbox states and the posting sequence number.
 
 ```sql
 WITH wanted(code) AS (VALUES
@@ -195,29 +195,29 @@ LEFT JOIN ledger_balances b ON b.account_id = a.id
 ORDER BY w.code;
 ```
 
-| 操作与顺序 | 核验和余额检查点（单位 10⁻⁶ USDT） |
+| Operation in sequence | Verification and balance checkpoints (units of 10⁻⁶ USDT) |
 |---|---|
-| `receipt add normal`，再次 add | 两次返回同一 event ID。钱包和暂挂各增 1,000,000,000。为观察两步，可先以 `--finalized 0` 启动，待记录快照后停栈，改为 2 并重启。reconciliation 核实后暂挂回到基线，卖方增加同额，钱包维持第一次增量 |
-| `receipt replay normal` | 新 event ID、下一 sequence，原 receipt_id、载荷和链上元组相同。ledger 复用原分录；reconciliation 隔离对同一回执的第二次认领。三项余额与核实后相同 |
-| `receipt add mismatch` | 回执 2,234,567 单位，独立链日志 1,234,567 单位，二者还有尚不足 1 单位的链上尾数。reconciliation 隔离，卖方可用不增。ledger 收到签名回执时仍会增加钱包与暂挂，需逐笔对照基线 |
-| `receipt add unfinalized` | 块 3 存在，默认 finalized=2，reconciliation 保持 pending 并重试。提高到 3 后可核实。此样本 raw=1,000,000,000,001，对应 1 单位 |
+| `receipt add normal`, then add again | Both calls return the same event ID. The wallet and suspense balances each increase by 1,000,000,000. To observe both steps, start with `--finalized 0`, record the snapshot, stop the stack, set the height to 2 and restart. After reconciliation verifies the receipt, suspense returns to baseline, the seller gains the same amount and the wallet retains its first increase. |
+| `receipt replay normal` | The event has a new ID and the next sequence, with the original receipt_id, payload and on-chain tuple. Ledger reuses the original posting. Reconciliation quarantines the second claim on the same receipt. All three balances match the post-verification snapshot. |
+| `receipt add mismatch` | The receipt reports 2,234,567 units and the independent chain log reports 1,234,567 units. Both also have an on-chain remainder below 1 unit. Reconciliation quarantines the transfer. The seller's available balance does not increase. Ledger still increases the wallet and suspense balances when it receives the signed receipt. Compare each posting against the baseline. |
+| `receipt add unfinalized` | Block 3 exists. With the default finalized=2, reconciliation stays pending and retries. Raising the height to 3 allows verification. This sample has raw=1,000,000,000,001, equivalent to 1 unit. |
 
-**验证核实事件先到。** 在发布一笔尚未使用的样本前停栈，例如预留上表的 unfinalized。临时把 `env/ledger.env` 中 AIPAY_LEDGER_COLLECTION_ADDR 指到未监听的本机端口，保留 reconciliation 的真实 collection 地址。启栈并发布样本，待链 finalized 达到样本高度。用 ledger 的只读连接查看 ledger_inbox，确认 reconciliation.matches 的 SellerDepositVerified 已到且 pending，三项余额仍处于该样本的基线。停栈恢复 ledger 地址，重启等待原回执到达。核对 ledger_trade_unmatched_receipts.posting_seq 与 ledger_trade_deposits.unmatched_seq 引用同一笔钱包分录，暂挂回到基线、卖方及钱包分别只增一次。整个验收只提交 collection 回执，核实事件由 reconciliation 签发。
+**`核实事件先到` (verification event arrives first).** Before publishing an unused sample, stop the stack. For example, reserve the unfinalized sample from the table. Temporarily point AIPAY_LEDGER_COLLECTION_ADDR in `env/ledger.env` to an unused local port and keep reconciliation's real collection address. Start the stack, publish the sample and wait for the chain's finalized height to reach the sample height. Use a read-only ledger connection to inspect ledger_inbox. Confirm that SellerDepositVerified from reconciliation.matches has arrived and is pending and that all three balances still match this sample's baseline. Stop the stack, restore ledger's collection address, restart and wait for the original receipt. Check that ledger_trade_unmatched_receipts.posting_seq and ledger_trade_deposits.unmatched_seq refer to the same wallet posting, suspense returns to baseline and the seller and wallet each increase only once. Submit only collection receipts during this validation. Reconciliation issues the verification event.
 
-## 契约流接线
+## Contract stream wiring
 
-| 契约流 | 本栈与验收边界 |
+| Contract stream | Stack wiring and validation scope |
 |---|---|
-| iam.applications | payment 经 mTLS 拉取，按 IAM 事件 JWKS 验签并检查新鲜度 |
-| collection.deposits | 9106 的开发生产者签发回执；ledger 与 reconciliation 拉取，后者还从独立 EVM RPC 核对原转账 |
-| payment.orders、payment.pricing | ledger 和 reconciliation 均配置 payment 地址、签名公钥与拉取开关 |
-| reconciliation.matches | ledger 与 collection.deposits 一起启用拉取。迟到回执、并发投递和旧授权样本分别核对两条流的游标与入账结果 |
-| ledger.trades、ledger.journal、ledger.checkpoints | ledger 提供资金事件与分录、签名检查点读取；本演示以授权的账户与冻结查询、属主分录证据核对。payment 消费 ledger.trades 的放币事实生成账户通知，订单恢复仍可查询账本 |
-| payment.account_notices | 仅 backend 拉取，按事件与 chat_id 投递到商户私聊和已绑定群 |
-| iam.business_ownership、iam.security | 前者的归属转移和 payment 拉取、后者的 settlement 消费仍待属主接入 |
-| collection.sweeps、settlement.wallets、settlement.withdrawals、reconciliation.attestations | 这些流仍待生产端或消费端接线，阶段 2 演示覆盖模拟收款、预存及担保资金流 |
+| iam.applications | Payment pulls over mTLS, verifies signatures against the IAM event JWKS and checks freshness. |
+| collection.deposits | The development producer on 9106 signs receipts. Ledger and reconciliation pull them. Reconciliation also checks the original transfer through an independent EVM RPC. |
+| payment.orders, payment.pricing | Both ledger and reconciliation configure the payment address, signing public key and pull switches. |
+| reconciliation.matches | Ledger enables pulling this stream alongside collection.deposits. The late receipt, concurrent delivery and stale authorization samples each check the two stream cursors and the posting results. |
+| ledger.trades, ledger.journal, ledger.checkpoints | Ledger exposes funds events, journal entries and signed checkpoints for reading. The demo verifies these through authorized account and hold queries and the owner's journal evidence. Payment consumes release facts from ledger.trades to generate account notices. Order recovery can still query the ledger. |
+| payment.account_notices | Only backend pulls this stream. It delivers notices by event and chat_id to the merchant's private chat and bound group. |
+| iam.business_ownership, iam.security | The owners still need to wire ownership transfers and payment pulls for the first stream, and settlement consumption for the second. |
+| collection.sweeps, settlement.wallets, settlement.withdrawals, reconciliation.attestations | These streams still need producer or consumer wiring. The phase 2 demo covers simulated payments, deposits and escrow funds flows. |
 
-验证机可用隔离实例设置 AIPAY_TEST_DATABASE_URL、AIPAY_TEST_REDIS_URL 执行 `make test-integration`。保留每个场景的两份报告和状态目录内对应服务的日志。
+On the validation host, point AIPAY_TEST_DATABASE_URL and AIPAY_TEST_REDIS_URL at isolated instances and run `make test-integration`. Retain both reports for each scenario and the corresponding service logs in the state directory.
 
 ## Merchant and upstream Telegram scenarios
 
