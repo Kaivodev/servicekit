@@ -257,7 +257,8 @@ func TestRetryDropsStalledConnection(t *testing.T) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		if calls.Add(1) == 1 {
 			<-r.Context().Done()
-			return
+			// A stalled connection must not send an implicit 200 on cancellation.
+			panic(http.ErrAbortHandler)
 		}
 		decryptResponse(t, w)
 	}))

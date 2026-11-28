@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -13,8 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -142,36 +145,82 @@ func TestKubeMarketPipe(t *testing.T) {
 	}
 }
 
+// Each candidate covers the eight driver ports and the simulator. Keep the
+// entire block out of the range used by automatic outbound and listener binds.
+func forwardTestBlocks(t *testing.T) []int {
+	t.Helper()
+	first, last := 49152, 65535 // Darwin's default ephemeral range.
+	if runtime.GOOS == "linux" {
+		data, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fscan(bytes.NewReader(data), &first, &last); err != nil || first < 1 || last < first || last > 65535 {
+			t.Fatalf("invalid Linux ephemeral port range %q", data)
+		}
+	}
+	var bases []int
+	for _, span := range [][2]int{{1024, first - 1}, {max(1024, last+1), 65535}} {
+		for base := span[0]; base+8 <= span[1]; base += 9 {
+			bases = append(bases, base)
+		}
+	}
+	if len(bases) == 0 {
+		t.Fatalf("no nine-port block outside ephemeral range %d-%d", first, last)
+	}
+	rand.Shuffle(len(bases), func(i, j int) { bases[i], bases[j] = bases[j], bases[i] })
+	return bases[:min(3, len(bases))]
+}
+
+func forwardBindConflict(t *testing.T, k *kubeEnvironment, msg string) bool {
+	t.Helper()
+	if service, _, exited := strings.Cut(msg, " exited before binding "); exited {
+		// Only the fake's bind syscall can create this service's marker.
+		service = strings.TrimPrefix(service, "port-forward for ")
+		err := os.Remove(filepath.Join(k.dir, service+".eaddrinuse"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	for offset := range 9 {
+		if msg == fmt.Sprintf("local port %d already in use", k.base+offset) {
+			// The driver's preflight uses this message for any listen error.
+			l, err := net.Listen("tcp4", k.local(offset))
+			if err == nil {
+				l.Close()
+			}
+			return errors.Is(err, syscall.EADDRINUSE)
+		}
+	}
+	return false
+}
+
 func TestKubeForwards(t *testing.T) {
 	for _, fail := range []string{"", "service/ledger-pg-rw"} {
 		t.Run("failed="+fail, func(t *testing.T) {
 			k := fakeKube(t)
 			t.Setenv("FAIL_FORWARD", fail)
-			// Reserve a test range for the eight base ports and the simulator.
-			for {
-				k.base = 20000 + rand.IntN(20000)
-				if k.base <= 65527 {
-					var held []net.Listener
-					for i := 0; i < 9; i++ {
-						l, e := net.Listen("tcp4", k.local(i))
-						if e != nil {
-							break
-						}
-						held = append(held, l)
-					}
-					for _, l := range held {
-						l.Close()
-					}
-					if len(held) == 9 {
-						k.simPort = k.base + 8
-						break
-					}
+			defer k.closeForwards()
+			var msg string
+			for _, base := range forwardTestBlocks(t) {
+				k.base, k.simPort = base, base+8
+				msg = failureText(k.startForwards)
+				if !forwardBindConflict(t, k, msg) {
+					break
+				}
+				t.Logf("port conflict in block %d-%d: %s", base, base+8, msg)
+				k.closeForwards()
+			}
+			want := ""
+			if fail != "" {
+				want = fmt.Sprintf("port-forward for ledger-pg-rw exited before binding %d:5432", k.base+6)
+				if _, err := os.Stat(filepath.Join(k.dir, "failed-forward")); err != nil {
+					t.Fatalf("expected %s to trigger FAIL_FORWARD, got %q", fail, msg)
 				}
 			}
-			defer k.closeForwards()
-			msg := failureText(k.startForwards)
-			if (msg != "") != (fail != "") {
-				t.Fatal(msg)
+			if msg != want {
+				t.Fatalf("startForwards: got %q, want %q", msg, want)
 			}
 			if fail == "" && len(k.forwards) != 7 {
 				t.Fatal("missing port-forward")

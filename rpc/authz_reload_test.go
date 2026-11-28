@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -252,37 +253,25 @@ func TestCertificateHotReload(t *testing.T) {
 	// CA rotation: both sides trust old and new CAs, then switch leaves.
 	second := newAuthority(t)
 	replace(t, filepath.Join(dir, "ca.crt"), append(append([]byte{}, first.pem...), second.pem...))
+	reloadTrust := func() {
+		t.Helper()
+		for _, m := range []*mtls.Material{iam, backend} {
+			if changed, err := m.Reload(); err != nil || !changed {
+				t.Fatalf("trust bundle reload: changed=%v err=%v", changed, err)
+			}
+		}
+	}
+	reloadTrust()
 	second.issue(t, dir, "iam", 2001)
 	second.issue(t, dir, "backend", 2002)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go iam.Watch(ctx, 10*time.Millisecond, logging.New(io.Discard, slog.LevelInfo))
-	go backend.Watch(ctx, 10*time.Millisecond, logging.New(io.Discard, slog.LevelInfo))
-	deadline := time.Now().Add(3 * time.Second)
-	for serverSerial(t, server, backend) != 2001 {
-		if time.Now().After(deadline) {
-			t.Fatal("watch did not apply the rotated certificate")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	// Drop the old CA; new connections keep working on the new chain only.
+	watchRotatedLeaves(t, server, iam, backend)
+
+	// Both peers now present leaves from the second CA.
 	replace(t, filepath.Join(dir, "ca.crt"), second.pem)
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		if _, err := iam.Reload(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := backend.Reload(); err != nil {
-			t.Fatal(err)
-		}
-		if serverSerial(t, server, backend) == 2001 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("old CA removal broke the server")
-		}
+	reloadTrust()
+	if serial := serverSerial(t, server, backend); serial != 2001 {
+		t.Fatalf("server presents serial %d after old CA removal", serial)
 	}
-	cancel()
 
 	// An invalid update (key not matching the certificate) is refused and the
 	// working material stays in place.
@@ -309,5 +298,31 @@ func TestCertificateHotReload(t *testing.T) {
 	}
 	if err := iam.Check(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func watchRotatedLeaves(t *testing.T, server *Server, iam, backend *mtls.Material) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	var watchers sync.WaitGroup
+	defer func() { cancel(); watchers.Wait() }()
+	for _, m := range []*mtls.Material{iam, backend} {
+		watchers.Go(func() { m.Watch(ctx, 10*time.Millisecond, logging.New(io.Discard, slog.LevelInfo)) })
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		client, err := backend.Client("iam", "iam")
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverLeaf := serverSerial(t, server, backend)
+		clientLeaf := client.Certificates[0].Leaf.SerialNumber.Int64()
+		if serverLeaf == 2001 && clientLeaf == 2002 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("watch did not rotate both leaves: iam=%d backend=%d", serverLeaf, clientLeaf)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

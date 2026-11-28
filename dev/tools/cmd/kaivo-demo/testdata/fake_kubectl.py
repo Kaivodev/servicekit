@@ -1,5 +1,6 @@
 """Offline kubectl with a multi-word wrapper, real sockets and redaction sentinels."""
 import base64
+import errno
 import json
 import os
 from pathlib import Path
@@ -30,12 +31,18 @@ if verb == "rollout":
 elif verb == "port-forward":
     assert args[:2] == ["--address", "127.0.0.1"]
     if args[2] == os.getenv("FAIL_FORWARD"):
+        (root / "failed-forward").touch()
         sys.exit(1)
     listeners = []
     for mapping in args[3:]:
         local, remote = map(int, mapping.split(":"))
         sock = socket.socket()
-        sock.bind(("127.0.0.1", local))
+        try:
+            sock.bind(("127.0.0.1", local))
+        except OSError as err:
+            if err.errno == errno.EADDRINUSE:
+                (root / (args[2].removeprefix("service/") + ".eaddrinuse")).touch()
+            raise
         sock.listen(8)
         listeners.append(sock)
         print(f"Forwarding from 127.0.0.1:{local} -> {remote}", flush=True)
