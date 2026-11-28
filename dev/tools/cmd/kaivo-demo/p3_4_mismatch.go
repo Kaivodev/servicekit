@@ -61,13 +61,16 @@ func (t tradeRun) approveRecovery(caseID, outcome string) object {
 		if outcome == "refund_observed" {
 			body["refund_amount"] = strconv.FormatInt(observedMinor, 10)
 		}
-		r := d.browser("risk").write("recover/"+caseID, t.orderPath("amount-mismatch-recoveries"), func() object { return body })
+		// A case reopened by a failed refund takes a second recovery: key each
+		// submission by its outcome.
+		label := outcome + "/" + caseID
+		r := d.browser("risk").write("recover/"+label, t.orderPath("amount-mismatch-recoveries"), func() object { return body })
 		requester := d.required("user/risk")
 		a := requireRecoveryApproval(r, "amount_mismatch_recovery", t.order, requester)
 		op := obj(obj(a["material"])["amount_mismatch_recovery"])
 		recovery := obj(r["recovery"])
 		var sent object
-		require(d.read("write/"+d.scope+"/recover/"+caseID+"/body", &sent) && matchesProposal(op, sent) &&
+		require(d.read("write/"+d.scope+"/recover/"+label+"/body", &sent) && matchesProposal(op, sent) &&
 			recovery["recovery_id"] == op["recovery_id"] && recovery["case_id"] == caseID && recovery["order_id"] == t.order &&
 			recovery["approval_request_id"] == obj(a["approval_request"])["id"], "recovery approval does not match the submitted proposal")
 		if outcome == "refund_observed" {
@@ -75,7 +78,7 @@ func (t tradeRun) approveRecovery(caseID, outcome string) object {
 		} else {
 			require(op["refund_amount"] == nil && op["refund_id"] == nil && num(op, "reverify_attempt") == 1, "unexpected reverify terms")
 		}
-		d.approveExisting("recovery/"+caseID, "payment", requester, "/amount-mismatch-recoveries", a)
+		d.approveExisting("recovery/"+label, "payment", requester, "/amount-mismatch-recoveries", a)
 		d.evidence("recovery", recovery)
 	})
 	return obj(step.Evidence["recovery"])
@@ -86,6 +89,14 @@ func (d *driver) runMismatchReverify() {
 	caseID := t.openMismatch()
 	t.step("Clear the per-order query override", t.clearQueryAmount)
 	recovery := t.approveRecovery(caseID, "reverify")
+	t.reverifiedRelease(caseID, recovery, true)
+}
+
+// With the per-order override gone, the approved re-query matches to the
+// cent, OrderPaid reaches ledger and reconciliation releases on its own.
+// Balance deltas need the idle baseline taken before the order was created.
+func (t tradeRun) reverifiedRelease(caseID string, recovery object, balances bool) {
+	d := t.d
 	t.step("Match the paid re-verification to OrderPaid", func() {
 		d.waitFor("OrderPaid after the approved query", 2*time.Minute, func() bool {
 			rows := d.facts("payment", "paid recovery query", `SELECT p.event_id,p.sequence,q.exchange_id
@@ -104,7 +115,7 @@ func (d *driver) runMismatchReverify() {
 		c := obj(detail["mismatch_case"])
 		require(c["case_id"] == caseID && c["state"] == "resolved" && c["resolution"] == "reverified_paid" && num(c, "reverify_attempts") == 1, "case did not resolve through re-verification")
 	})
-	t.release()
+	t.releaseStep(balances)
 	t.step("Confirm payment completed the order", func() { t.awaitOrderStatus("completed") })
 }
 
@@ -213,4 +224,8 @@ func (d *driver) runMismatchRefundFailed() {
 		t.merchantUnpaid()
 		t.clearQueryAmount()
 	})
+	// The reopened case accepts another recovery. R1 re-verifies the payment
+	// and the order completes, so the scenario leaves no escrow behind.
+	recovery := t.approveRecovery(caseID, "reverify")
+	t.reverifiedRelease(caseID, recovery, false)
 }

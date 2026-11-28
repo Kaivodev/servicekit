@@ -366,7 +366,11 @@ func checkBalanceDelta(before, after object, seller, merchant, fees int64) {
 	require(num(after, "seller")-num(before, "seller") == seller && num(after, "merchant")-num(before, "merchant") == merchant &&
 		num(after, "ledger_fee_accounts")-num(before, "ledger_fee_accounts") == fees, "卖方可用、商户可用或三项费用余额变化不符")
 }
-func (t tradeRun) release() object {
+func (t tradeRun) release() object { return t.releaseStep(true) }
+
+// Without balances the step checks the journal, the authorization and the
+// independent observation only; another scenario measures the deltas.
+func (t tradeRun) releaseStep(balances bool) object {
 	step := t.step("风控到期与独立放币", func() {
 		h := t.terminal("RELEASED")
 		require(h["risk_release_at"] != nil && num(h, "released_seq") > num(h, "reserve_seq"), "missing release journal")
@@ -381,8 +385,13 @@ func (t tradeRun) release() object {
 		if t.d.liveEPay {
 			t.d.evidence("independent_paid_observations", calls)
 		}
-		t.finish(true)
+		if balances {
+			t.finish(true)
+		}
 	})
+	if !balances {
+		return nil
+	}
 	return obj(step.Evidence["after"])
 }
 func (t tradeRun) notify() {
