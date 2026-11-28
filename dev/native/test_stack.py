@@ -249,8 +249,8 @@ class Configuration(unittest.TestCase):
         # The digests cover every filename and byte, including key order.
         # Fix the volatile env inputs and substitute the temporary state path.
         for compose, expected in (
-            (False, "1879ebc8f5d9aaece17a3b169c7a76250589314b115090dea3f493360850cd3d"),
-            (True, "2141843472fb960879be8397933fc28d21bdd7676110d62d24849b8e00d52b48"),
+            (False, "56b32affe628ae8ccee42577edd51cd2b88a5bbcbeb830d5f1be0a6c3de58763"),
+            (True, "dcc24f3f4ab505ce73f968259c990c2f2b61dd23cd951e04badec6494a618f79"),
         ):
             with self.subTest(compose=compose), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ, {}, clear=True), patch.object(cfg, "generate_inputs"), \
@@ -437,6 +437,7 @@ class Configuration(unittest.TestCase):
         public = Path("/run/kaivo/public") if compose else root / "certs/public"
         inputs = Path("/run/kaivo/inputs") if compose else root / "inputs/ledger"
         self.assertEqual(envs["payment"]["AIPAY_PAYMENT_REFUND_OBJECTION_WINDOW"], "10s")
+        self.assertEqual(envs["payment"]["AIPAY_PAYMENT_RISK_EXTENSION_NOTICES_ENABLED"], "true")
         self.assertEqual(envs["payment"]["AIPAY_PAYMENT_REFUND_NOTICES_ENABLED"], "true")
         self.assertEqual(envs["reconciliation"]["AIPAY_RECONCILIATION_REFUND_OBJECTION_WINDOW_MIN"], "10s")
         self.assertEqual(envs["payment"]["AIPAY_PAYMENT_EVENTS"], "on")
