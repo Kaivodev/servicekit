@@ -17,6 +17,11 @@ import (
 )
 
 func TestServeKubeFixtures(t *testing.T) {
+	t.Run("merchant only", func(t *testing.T) { exerciseKubeFixtures(t, false) })
+	t.Run("both bots", func(t *testing.T) { exerciseKubeFixtures(t, true) })
+}
+
+func exerciseKubeFixtures(t *testing.T, upstream bool) {
 	// Unix socket paths on Darwin are limited to 103 bytes.
 	dir, e := os.MkdirTemp("/tmp", "demo-fixture-")
 	if e != nil {
@@ -27,6 +32,14 @@ func TestServeKubeFixtures(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "token")
 	check(atomic(tokenPath, []byte("test-only-bot")))
 	t.Setenv("AIPAY_TELEGRAM_BOT_TOKEN_FILE", tokenPath)
+	t.Setenv("AIPAY_TELEGRAM_UPSTREAM_ENABLED", "")
+	t.Setenv("AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_URL", "")
+	t.Setenv("AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE", "")
+	if upstream {
+		path := filepath.Join(t.TempDir(), "upstream-token")
+		check(atomic(path, []byte("10002:fixture")))
+		t.Setenv("AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE", path)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	listeners := map[string]net.Listener{}
 	for _, addr := range []string{"0.0.0.0:8081", "0.0.0.0:8082", "0.0.0.0:3128", "127.0.0.1:8088"} {
@@ -66,6 +79,12 @@ func TestServeKubeFixtures(t *testing.T) {
 	key := "fixture-only-v1-key"
 	cfg := fixtureConfig{Token: "test-only-bot", Webhook: "https://merchant.aipay.test/telegram/webhook", V1: encoded(object{"PID": "10001", "Key": key})}
 	installFixtureConfig(dir, bytes.NewReader(encoded(cfg)))
+	if upstream {
+		both := cfg
+		both.UpstreamToken, both.UpstreamWebhook = "10002:fixture", upstreamURL
+		installFixtureConfig(dir, bytes.NewReader(encoded(both)))
+		installFixtureConfig(dir, bytes.NewReader(encoded(cfg)))
+	}
 	handoff := cfg
 	handoff.Token = ""
 	for _, tc := range []struct {
@@ -93,6 +112,15 @@ func TestServeKubeFixtures(t *testing.T) {
 		}
 		defer r.Body.Close()
 		return r.StatusCode
+	}
+	u, err := localHTTP.Post("http://"+listeners["0.0.0.0:8081"].Addr().String()+"/bot10002:fixture/getWebhookInfo", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(u.Body)
+	u.Body.Close()
+	if err != nil || upstream && (u.StatusCode != 200 || !bytes.Contains(got, []byte(upstreamURL))) || !upstream && u.StatusCode != 404 {
+		t.Fatal("upstream fixture activation")
 	}
 	if send("sendMessage", object{"chat_id": merchantUser, "text": "test delivery"}) != 200 {
 		t.Fatal("Bot API")

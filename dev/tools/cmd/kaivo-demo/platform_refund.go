@@ -135,7 +135,7 @@ func (d *driver) platformRefundSuccess() {
 		t.noUpstreamRefund()
 		t.awaitOrderStatus("refunded")
 		d.waitFor("seller pending and merchant succeeded notices", time.Minute, func() bool {
-			notices := t.refundNotices(refund)
+			notices := t.platformRefundNotices(refund)
 			return notices["seller_pending"] != nil && notices["merchant_succeeded"] != nil
 		})
 	})
@@ -158,37 +158,60 @@ func (t tradeRun) awaitOrderStatus(status string) object {
 	return order
 }
 
-// The seller can receive another pending notice after rejection. Match both
-// audiences to this refund and keep only public outbox references in the report.
-func (t tradeRun) refundNotices(refund string) map[string]object {
+// A platform refund can have another pending notice after evidence rejection.
+// Report the latest event of each kind for that workflow.
+func (t tradeRun) platformRefundNotices(refund string) map[string]object {
+	latest := map[string]object{}
+	for kind, events := range t.refundNotices(refund, "platform:"+refund) {
+		latest[kind] = events[len(events)-1]
+	}
+	t.d.evidence("refund_notice_events", latest)
+	return latest
+}
+
+// The seller notice carries the refund ID and the merchant notice carries
+// the external refund number. Keep only sequenced, public outbox references.
+func (t tradeRun) refundNotices(refund, outRefundNo string) map[string][]object {
 	d := t.d
 	rows := d.rows("payment", "refund notices", `SELECT event_id,event_type,sequence,sequenced_at,encode(payload,'base64') AS notice
 		FROM payment_outbox WHERE refund_notice_order_id=$1 AND stream='payment.account_notices' AND sequence IS NOT NULL
 		ORDER BY sequence`, t.order)
-	seen := map[string]object{}
+	seen := map[string][]object{}
 	for _, r := range rows {
-		proof := object{"event_id": r["event_id"], "sequence": r["sequence"], "sequenced_at": r["sequenced_at"]}
+		var kind string
 		switch r["event_type"] {
 		case "SellerRefundNotice":
 			var m pay.SellerRefundNotice
 			check(proto.Unmarshal(standard(str(r, "notice")), &m))
-			if m.OrderId == t.order && m.SellerAccountId == d.required("seller-account") && m.Subject.GetRefundId() == refund && m.Kind == pay.SellerRefundNoticeKind_SELLER_REFUND_NOTICE_KIND_PENDING {
-				seen["seller_pending"] = proof
+			if m.OrderId != t.order || m.SellerAccountId != d.required("seller-account") || m.Subject.GetRefundId() != refund || m.Kind != pay.SellerRefundNoticeKind_SELLER_REFUND_NOTICE_KIND_PENDING {
+				continue
 			}
+			kind = "seller_pending"
 		case "MerchantRefundNotice":
 			var m pay.MerchantRefundNotice
 			check(proto.Unmarshal(standard(str(r, "notice")), &m))
-			if m.OrderId == t.order && m.AccountId == d.required("merchant-account") && m.OutRefundNo == "platform:"+refund {
-				switch m.Kind {
-				case pay.MerchantRefundNoticeKind_MERCHANT_REFUND_NOTICE_KIND_SUCCEEDED:
-					seen["merchant_succeeded"] = proof
-				case pay.MerchantRefundNoticeKind_MERCHANT_REFUND_NOTICE_KIND_FAILED:
-					seen["merchant_failed"] = proof
-				}
+			if m.OutRefundNo != outRefundNo {
+				continue
 			}
+			require(m.OrderId == t.order && m.AccountId == d.required("merchant-account") && m.OutTradeNo == t.number, "unexpected merchant refund notice")
+			switch m.Kind {
+			case pay.MerchantRefundNoticeKind_MERCHANT_REFUND_NOTICE_KIND_CREATED:
+				kind = "merchant_created"
+			case pay.MerchantRefundNoticeKind_MERCHANT_REFUND_NOTICE_KIND_CONFIRMING:
+				kind = "merchant_confirming"
+			case pay.MerchantRefundNoticeKind_MERCHANT_REFUND_NOTICE_KIND_SUCCEEDED:
+				kind = "merchant_succeeded"
+			case pay.MerchantRefundNoticeKind_MERCHANT_REFUND_NOTICE_KIND_FAILED:
+				kind = "merchant_failed"
+			default:
+				stop("unknown merchant refund notice kind")
+			}
+		default:
+			continue
 		}
+		proof := object{"event_id": r["event_id"], "event_type": r["event_type"], "sequence": r["sequence"], "sequenced_at": r["sequenced_at"]}
+		seen[kind] = append(seen[kind], proof)
 	}
-	d.evidence("refund_notice_events", seen)
 	return seen
 }
 
@@ -207,7 +230,7 @@ func (t tradeRun) restoredOrder(refund string, reservationVersion int64) {
 			// FAILED notice only on projecting RESERVED or RELEASED. If already
 			// sequenced before the only release, its projection had to be RISK_HELD.
 			require(d.native(), "order already released before RISK_HELD was observed")
-			notice := t.refundNotices(refund)["merchant_failed"]
+			notice := t.platformRefundNotices(refund)["merchant_failed"]
 			if notice == nil {
 				return false
 			}

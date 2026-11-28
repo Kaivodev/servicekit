@@ -15,6 +15,8 @@ import tempfile
 from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl
 import uuid
 
+from telegram_config import telegram_settings
+
 LIBRARY = Path(__file__).resolve().parents[1]
 WORKSPACE = LIBRARY.parent
 STATE = WORKSPACE / ".local" / "dev"
@@ -543,6 +545,7 @@ def upgrade_demo(root, compose=False):
         if svc == "payment" and values.get("AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"):
             del additions["AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"]
         settings = demo_settings(root, svc, compose)
+        settings.update(telegram_settings(root, svc, compose, values, write))
         if svc == "ledger":
             for name in ("AIPAY_LEDGER_REPORT_KEY_ID", "AIPAY_LEDGER_REPORT_KEY_FILE"):
                 if values.get(name):
@@ -671,6 +674,7 @@ def prepare(root, admin, cache, queue, compose=False):
                               TELEGRAM_WEBHOOK_URL="https://merchant.aipay.test/telegram/webhook", TELEGRAM_BOT_TOKEN_FILE=inputs / "bot-token",
                               TELEGRAM_WEBHOOK_SECRET=secrets.token_urlsafe(32), TELEGRAM_API_BASE_URL="http://127.0.0.1:9081")
             env = {"AIPAY_" + k: str(v) for k, v in values.items()}
+            env.update(telegram_settings(root, svc, compose, env, write))
             for name, peer in GATEWAYS.items():
                 if peer == svc:
                     env.update(gateway_client_settings(name))

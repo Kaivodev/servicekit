@@ -717,7 +717,7 @@ func (d *driver) run(s string) {
 				d.login(n)
 			}
 		})
-	} else {
+	} else if upstreamScenarios[s] == nil {
 		d.orderSessions(s)
 	}
 	scenarios[s](d)

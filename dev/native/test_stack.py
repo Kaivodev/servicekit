@@ -76,6 +76,11 @@ class Configuration(unittest.TestCase):
         contract = cfg.WORKSPACE / "backend/docs/examples/telegram-routes.json"
         if contract.exists():
             self.assertEqual(bot, json.loads(contract.read_text()))
+        upstream = [r for r in routes if r["path"].startswith("/upstream-bot/")]
+        self.assertEqual(len(upstream), 12)
+        contract = contract.with_name("telegram-upstream-routes.json")
+        if contract.exists():
+            self.assertEqual(upstream, json.loads(contract.read_text()))
         coverage = [r for r in routes if r["path"].startswith("/api/v1/platform/coverage/")]
         expected = [
             ("GET", "status", "read"), ("GET", "addresses", "read"), ("GET", "attestations", "read"),
@@ -246,7 +251,8 @@ class Configuration(unittest.TestCase):
                 self.assertFalse(root.parent.exists())
 
     def test_default_prepared_env_files(self):
-        # The digests cover every filename and byte, including key order.
+        # The digests cover every filename and byte, including key order, except
+        # the settings added for the second bot and seller notices (A149).
         # Fix the volatile env inputs and substitute the temporary state path.
         for compose, expected in (
             (False, "56b32affe628ae8ccee42577edd51cd2b88a5bbcbeb830d5f1be0a6c3de58763"),
@@ -271,7 +277,10 @@ class Configuration(unittest.TestCase):
                             "redis://queue:6379", compose)
                 digest = hashlib.sha256()
                 for path in sorted((root / "env").iterdir()):
-                    digest.update(path.name.encode() + b"\0" + path.read_bytes().replace(os.fsencode(root), b"STATE") + b"\0")
+                    original = b"".join(line for line in path.read_bytes().splitlines(keepends=True)
+                                        if not line.startswith((b"AIPAY_TELEGRAM_UPSTREAM_", b"AIPAY_PAYMENT_SELLER_NOTICES_ENABLED=",
+                                                                b"AIPAY_PAYMENT_SELLER_LOW_INVENTORY_NOTICE_INTERVAL=")))
+                    digest.update(path.name.encode() + b"\0" + original.replace(os.fsencode(root), b"STATE") + b"\0")
                 self.assertEqual(digest.hexdigest(), expected)
 
     def test_portal_origins(self):
@@ -371,6 +380,8 @@ class Configuration(unittest.TestCase):
                 envs = {name: dict(line.split("=", 1) for line in files[root / "env" / (name + ".env")].splitlines())
                         for name in cfg.SERVICES}
                 self.assertTrue(all(env["AIPAY_LOG_OUTPUT"] == "file" for env in envs.values()))
+                self.assertTrue(files[root / "inputs/backend/upstream-bot-token"].startswith("10002:"))
+                self.assertTrue(files[root / "inputs/backend/bot-token"].startswith("10001:"))
                 self.assertEqual(envs["backend"]["AIPAY_PLATFORM_ORIGIN"], platform)
                 self.assertEqual(envs["backend"]["AIPAY_SELLER_ORIGIN"], seller)
                 self.assertEqual(envs["backend"]["AIPAY_CASHIER_ORIGIN"], cashier or "https://pay.aipay.test")
@@ -436,6 +447,15 @@ class Configuration(unittest.TestCase):
     def assert_demo_settings(self, envs, root, compose):
         public = Path("/run/kaivo/public") if compose else root / "certs/public"
         inputs = Path("/run/kaivo/inputs") if compose else root / "inputs/ledger"
+        backend = envs["backend"]
+        self.assertEqual(backend["AIPAY_TELEGRAM_UPSTREAM_ENABLED"], "true")
+        self.assertEqual(backend["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_URL"], "https://merchant.aipay.test/telegram/upstream/webhook")
+        self.assertEqual(backend["AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE"],
+                         str((Path("/run/kaivo/inputs") if compose else root / "inputs/backend") / "upstream-bot-token"))
+        self.assertTrue(backend["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET"])
+        self.assertNotEqual(backend["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET"], backend.get("AIPAY_TELEGRAM_WEBHOOK_SECRET"))
+        self.assertEqual(envs["payment"]["AIPAY_PAYMENT_SELLER_NOTICES_ENABLED"], "true")
+        self.assertEqual(envs["payment"]["AIPAY_PAYMENT_SELLER_LOW_INVENTORY_NOTICE_INTERVAL"], "5m")
         self.assertEqual(envs["payment"]["AIPAY_PAYMENT_REFUND_OBJECTION_WINDOW"], "10s")
         self.assertEqual(envs["payment"]["AIPAY_PAYMENT_RISK_EXTENSION_NOTICES_ENABLED"], "true")
         self.assertEqual(envs["payment"]["AIPAY_PAYMENT_REFUND_NOTICES_ENABLED"], "true")
@@ -464,6 +484,7 @@ class Configuration(unittest.TestCase):
                 cfg.save_env(root / "env/iam-migrate.env", {"AIPAY_DATABASE_URL": "iam-owner"})
                 cfg.save_env(root / "env/iam.env", {"AIPAY_DATABASE_URL": "iam-runtime"})
                 cfg.save_env(root / "env/payment.env", {"AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE": "custom-review.json"})
+                upstream_identity = None
                 seed = None
                 for _ in range(2):
                     if compose:
@@ -480,6 +501,13 @@ class Configuration(unittest.TestCase):
                                     subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout"]))
                     envs = {s: cfg.read_env(root / "env" / (s + ".env")) for s in ("backend", "ledger", "payment", "reconciliation")}
                     self.assert_demo_settings(envs, root, compose)
+                    token = root / "inputs/backend/upstream-bot-token"
+                    self.assertEqual(token.stat().st_mode & 0o777, 0o600)
+                    self.assertTrue(token.read_text().startswith("10002:"))
+                    identity = (token.read_text(), envs["backend"]["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET"])
+                    if upstream_identity is None:
+                        upstream_identity = identity
+                    self.assertTrue(identity == upstream_identity)
                     self.assertEqual(envs["payment"]["AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"], "custom-review.json")
                     self.assertEqual(json.loads((root / "inputs/iam/routes.json").read_bytes()), cfg.routes())
                     self.assertEqual(cfg.read_env(root / "env/iam-sellers.env"),

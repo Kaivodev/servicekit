@@ -24,32 +24,39 @@ func TestLiveOrderRouteAndResume(t *testing.T) {
 	}
 }
 
-func testLiveOrderRouteAndResume(t *testing.T, mode string) {
+func demoTestDatabase(t *testing.T, root string, owners ...string) *pgx.Conn {
+	t.Helper()
 	dsn := os.Getenv("AIPAY_TEST_DATABASE_URL")
 	require(dsn != "", "isolated PostgreSQL required")
 	ctx := t.Context()
 	db, err := pgx.Connect(ctx, dsn)
 	check(err)
-	defer db.Close(context.Background())
-	schema := "live_test_" + strings.ReplaceAll(id(), "-", "")
+	t.Cleanup(func() { db.Close(context.Background()) })
+	schema := "demo_test_" + strings.ReplaceAll(id(), "-", "")
 	_, err = db.Exec(ctx, "CREATE SCHEMA "+schema)
 	check(err)
-	defer db.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+	t.Cleanup(func() { db.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
 	_, err = db.Exec(ctx, "SET search_path TO "+schema)
 	check(err)
-	_, err = db.Exec(ctx, `CREATE TABLE payment_orders(id text, channel_code text, channel_account_id text, data jsonb,
-		account_id text, application_id text, out_trade_no text, trade_no text);
-		CREATE TABLE ledger_trade_reservations(order_id text, paid_verified_at timestamptz)`)
-	check(err)
-	root := t.TempDir()
 	u, err := url.Parse(dsn)
 	check(err)
 	query := u.Query()
 	query.Set("search_path", schema)
 	u.RawQuery = query.Encode()
-	for _, owner := range []string{"payment", "ledger"} {
+	for _, owner := range owners {
 		check(atomic(filepath.Join(root, "env", owner+"-migrate.env"), []byte("AIPAY_DATABASE_URL="+u.String())))
 	}
+	return db
+}
+
+func testLiveOrderRouteAndResume(t *testing.T, mode string) {
+	root := t.TempDir()
+	db := demoTestDatabase(t, root, "payment", "ledger")
+	ctx := t.Context()
+	_, err := db.Exec(ctx, `CREATE TABLE payment_orders(id text, channel_code text, channel_account_id text, data jsonb,
+		account_id text, application_id text, out_trade_no text, trade_no text);
+		CREATE TABLE ledger_trade_reservations(order_id text, paid_verified_at timestamptz)`)
+	check(err)
 	check(atomic(filepath.Join(root, "env/payment.env"), []byte("AIPAY_UPSTREAM_GATEWAY_ADDRESS=test")))
 	liveFile(t, testEnv)
 	t.Setenv("AIPAY_DEMO_EPAY_LIVE_WAIT", "0s")

@@ -311,40 +311,44 @@ func opaqueKeys(old, result materials) error {
 	isURL := func(s string) bool { return encoded32(base64.RawURLEncoding, s) }
 	raw := func() string { return string(randomBytes()) }
 	isRaw := func(s string) bool { return len(s) == 32 }
+	iam := []objectID{iamPrivate}
+	backend := []objectID{backendPrivate}
+	bots := []objectID{backendPrivate, fixturePrivate}
 	for _, spec := range []struct {
-		id       objectID
-		name     string
-		generate func() string
-		valid    func(string) bool
+		holders      []objectID
+		name, prefix string
+		generate     func() string
+		valid        func(string) bool
 	}{
-		{iamPrivate, "sealer.key", raw, isRaw},
-		{iamPrivate, "data-key", randomBase64, func(s string) bool { return encoded32(base64.StdEncoding, s) }},
-		{backendPrivate, "portal-cookie-key", randomURL, isURL},
-		{backendPrivate, "telegram-webhook-secret", randomURL, isURL},
-		{backendPrivate, "bot-token", func() string { return "10001:" + randomURL() }, func(s string) bool {
-			suffix, ok := strings.CutPrefix(s, "10001:")
-			return ok && isURL(suffix)
-		}},
+		{iam, "sealer.key", "", raw, isRaw},
+		{iam, "data-key", "", randomBase64, func(s string) bool { return encoded32(base64.StdEncoding, s) }},
+		{backend, "portal-cookie-key", "", randomURL, isURL},
+		{backend, "telegram-webhook-secret", "", randomURL, isURL},
+		{backend, "telegram-upstream-webhook-secret", "", randomURL, isURL},
+		{bots, "bot-token", "10001:", randomURL, isURL},
+		{bots, "upstream-bot-token", "10002:", randomURL, isURL},
 	} {
-		value, ok := old[spec.id][spec.name]
-		if spec.name == "bot-token" {
-			if peer, exists := old[fixturePrivate][spec.name]; exists {
-				if ok && value != peer {
-					return invalid(fixturePrivate, spec.name)
-				}
-				value, ok = peer, true
+		var value string
+		for _, id := range spec.holders {
+			saved, ok := old[id][spec.name]
+			if !ok {
+				continue
 			}
+			suffix, ok := strings.CutPrefix(saved, spec.prefix)
+			if !ok || !spec.valid(suffix) || (value != "" && value != saved) {
+				return invalid(id, spec.name)
+			}
+			value = saved
 		}
-		if !ok {
-			value = spec.generate()
+		if value == "" {
+			value = spec.prefix + spec.generate()
 		}
-		if !spec.valid(value) {
-			return invalid(spec.id, spec.name)
+		for _, id := range spec.holders {
+			result[id][spec.name] = value
 		}
-		result[spec.id][spec.name] = value
-		if spec.name == "bot-token" {
-			result[fixturePrivate][spec.name] = value
-		}
+	}
+	if result[backendPrivate]["telegram-upstream-webhook-secret"] == result[backendPrivate]["telegram-webhook-secret"] {
+		return invalid(backendPrivate, "telegram-upstream-webhook-secret")
 	}
 	return nil
 }

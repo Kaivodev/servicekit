@@ -265,6 +265,7 @@ func (d *driver) seller() {
 		d.invite("seller", "")
 		d.login("seller")
 	})
+	d.liveStep("Seller upstream bot binding", d.setupUpstreamBinding)
 	if reviewer, ok := d.demoEnvironment.(sellerReviewer); ok {
 		d.liveStep("开发卖方审核资料", func() {
 			reviewer.sellerReview(d.required("seller-account"), d.required("seller-owner"), d.required("seller-email"))

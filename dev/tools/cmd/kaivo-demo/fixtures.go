@@ -31,6 +31,7 @@ const demoGroup int64 = -10020812001
 const notifyOrigin = "http://localhost:9082"
 
 type message struct {
+	Bot      string `json:"bot,omitempty"`
 	ID, Chat int64
 	Text     string
 	Deleted  bool
@@ -99,10 +100,11 @@ func parseDocument(r *http.Request) (int64, *documentMeta, []byte, bool) {
 
 type receipt struct{ Trade, MerchantOrder, PID, Money, Status string }
 type fixtures struct {
-	dir, token, webhook string
-	mu                  sync.Mutex
-	host                string
-	config              syncatomic.Pointer[fixtureConfig]
+	dir, token, webhook            string
+	upstreamToken, upstreamWebhook string
+	mu                             sync.Mutex
+	host                           string
+	config                         syncatomic.Pointer[fixtureConfig]
 }
 
 func readRecords[T any](path string) ([]T, error) {
@@ -118,16 +120,15 @@ func readRecords[T any](path string) ([]T, error) {
 	return items, e
 }
 func (f *fixtures) bot(w http.ResponseWriter, r *http.Request) {
-	token, webhook := f.token, f.webhook
+	cfg := &fixtureConfig{Token: f.token, Webhook: f.webhook, UpstreamToken: f.upstreamToken, UpstreamWebhook: f.upstreamWebhook}
 	if f.host != "" {
-		cfg := f.config.Load()
+		cfg = f.config.Load()
 		if cfg == nil {
 			w.WriteHeader(503)
 			return
 		}
-		token, webhook = cfg.Token, cfg.Webhook
 	}
-	method, ok := strings.CutPrefix(r.URL.Path, "/bot"+token+"/")
+	bot, method, ok := cfg.selectBot(r.URL.Path)
 	if !ok || r.Method != "POST" {
 		http.NotFound(w, r)
 		return
@@ -155,11 +156,34 @@ func (f *fixtures) bot(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	var result any
 	switch method {
+	case "getMe":
+		prefix, _, _ := strings.Cut(bot.token, ":")
+		id, err := strconv.ParseInt(prefix, 10, 64)
+		if err != nil || id <= 0 {
+			w.WriteHeader(401)
+			return
+		}
+		result = object{"id": id, "is_bot": true, "first_name": bot.firstName, "username": bot.username}
 	case "getWebhookInfo":
-		result = object{"url": webhook}
+		updates := []string{"message", "callback_query", "chat_member"}
+		if f.host == "" {
+			faults, err := webhookFaults(f.dir)
+			if err != nil {
+				w.WriteHeader(500)
+				return
+			}
+			if faults[bot.name].WrongURL {
+				bot.webhook += "/wrong"
+			}
+			if faults[bot.name].DropChatMember {
+				updates = updates[:2]
+			}
+		}
+		result = object{"url": bot.webhook, "allowed_updates": updates, "pending_update_count": 0}
 	case "getChatMember":
 		status := "left"
-		if in.Chat == demoGroup && in.User == merchantUser {
+		if bot.name == merchantBot && in.Chat == demoGroup && in.User == merchantUser ||
+			bot.name == upstreamBot && in.Chat == sellerGroup && in.User == sellerUser {
 			status = "member"
 		}
 		result = object{"user": object{"id": in.User}, "status": status}
@@ -180,10 +204,10 @@ func (f *fixtures) bot(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(500)
 				return
 			}
-			msgs = append(msgs, message{ID: i, Chat: in.Chat, Text: in.Text, Document: doc})
+			msgs = append(msgs, message{Bot: bot.name, ID: i, Chat: in.Chat, Text: in.Text, Document: doc})
 			result = object{"message_id": i}
 		} else {
-			if in.ID < 1 || in.ID > int64(len(msgs)) || msgs[in.ID-1].Chat != in.Chat {
+			if in.ID < 1 || in.ID > int64(len(msgs)) || msgs[in.ID-1].Chat != in.Chat || botName(msgs[in.ID-1].Bot) != bot.name {
 				w.WriteHeader(400)
 				return
 			}
@@ -320,8 +344,13 @@ func connectMerchant(w http.ResponseWriter, r *http.Request, address string, rec
 func (d *driver) serve() {
 	env := d.env("backend")
 	readPortalOrigins(env)
-	f := fixtures{dir: d.dir, token: strings.TrimSpace(string(file(env["AIPAY_TELEGRAM_BOT_TOKEN_FILE"]))), webhook: env["AIPAY_TELEGRAM_WEBHOOK_URL"]}
+	f := fixtures{dir: d.dir, token: d.fixtureToken(env["AIPAY_TELEGRAM_BOT_TOKEN_FILE"]), webhook: env["AIPAY_TELEGRAM_WEBHOOK_URL"]}
 	require(f.token != "" && f.webhook != "", "missing Bot API configuration")
+	if upstreamEnabled(env) {
+		f.upstreamToken = d.fixtureToken(env["AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE"])
+		f.upstreamWebhook = env["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_URL"]
+		require(f.upstreamToken != "" && f.upstreamToken != f.token && f.upstreamWebhook != "", "invalid upstream Bot API configuration")
+	}
 	errs := make(chan error, 3)
 	for _, s := range []struct {
 		port   int

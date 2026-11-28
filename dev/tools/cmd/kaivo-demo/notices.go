@@ -2,12 +2,30 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
 
+// The order number can be either the platform trade number or a merchant's
+// order number. Match the notice wording as well as the heading.
+var orderNoticeText = regexp.MustCompile(`^订单 .+( 进入争议，请在上游门户查看并补充证据。| 的争议已结案，结果为| 的退款已| 的退款未能完成，| 已由平台发起退款，|：买家付款金额与订单不符，| 的风控期已延长，| 的风控延长申请未获批准，| 的风控延长申请已过期，| 的 USDT 预计到账时间调整为 )`)
+
 func accountNoticeText(s string) bool {
-	return strings.HasPrefix(s, "已收款\n") || strings.HasPrefix(s, "资金已可用\n") || strings.HasPrefix(s, "收款方式 ") && strings.Contains(s, " 审核结果：")
+	switch {
+	case strings.HasPrefix(s, "订单 "):
+		return orderNoticeText.MatchString(s)
+	case strings.HasPrefix(s, "通道 "):
+		return strings.Contains(s, " 因可用 USDT 不足错过一笔订单：可用 ")
+	case strings.HasPrefix(s, "新订单 "):
+		return strings.Contains(s, "。放币只认平台向上游查单的结果，无需在这里确认收款。")
+	case strings.HasPrefix(s, "收款方式 "):
+		return strings.Contains(s, " 审核结果：")
+	default:
+		return strings.HasPrefix(s, "已收款\n") || strings.HasPrefix(s, "资金已可用\n") ||
+			strings.HasPrefix(s, "退款待处理：订单 ") || strings.HasPrefix(s, "退款已超期：订单 ") ||
+			strings.HasPrefix(s, "退款已完成：订单 ") || strings.HasPrefix(s, "风控延长申请已提交：订单 ")
+	}
 }
 
 func (d *driver) ensureGroup() {
@@ -34,7 +52,7 @@ func noticeCopies(messages []message, heading, trade, number, expected string) m
 		if !strings.HasPrefix(m.Text, heading+"\n") || !(strings.Contains(m.Text, trade) || strings.Contains(m.Text, number)) {
 			continue
 		}
-		require(m.Chat == merchantUser || m.Chat == demoGroup, "notice sent to unexpected chat")
+		require(botName(m.Bot) == merchantBot && (m.Chat == merchantUser || m.Chat == demoGroup), "merchant notice sent by unexpected bot or to unexpected chat")
 		require(m.Text == expected && !m.Deleted && m.Document == nil, "notice differs from original order")
 		require(copies[m.Chat] == 0, "duplicate account notice for this order and chat")
 		copies[m.Chat] = m.ID
@@ -43,7 +61,7 @@ func noticeCopies(messages []message, heading, trade, number, expected string) m
 }
 
 func (d *driver) deliveries(event object) []object {
-	return d.rows("backend", "telegram_notice_deliveries", `SELECT d.event_id,i.sequence,i.event_type,d.chat_id,d.status,d.attempts FROM telegram_notice_deliveries d
+	return d.rows("backend", "telegram_notice_deliveries", `SELECT d.bot,d.event_id,i.sequence,i.event_type,d.chat_id,d.status,d.attempts FROM telegram_notice_deliveries d
         JOIN telegram_notice_inbox i USING(event_id) WHERE i.stream='payment.account_notices' AND i.event_id=$1 AND i.sequence=$2
         AND i.event_type=$3 AND i.status='applied' ORDER BY chat_id`, str(event, "event_id"), num(event, "sequence"), str(event, "event_type"))
 }

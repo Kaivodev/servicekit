@@ -1,6 +1,7 @@
 """Offline checks on a prepared stack. OpenSSL output stays inside the verifier."""
 import base64
 import json
+from pathlib import Path
 import re
 import stat
 import subprocess
@@ -84,6 +85,19 @@ def verify(root):
         if name == "notifier":
             check(not any(k.startswith(("AIPAY_DATABASE", "AIPAY_QUEUE", "AIPAY_SIGNING", "AIPAY_PLUGIN"))
                           for k in env), "unexpected notifier credentials")
+    backend = read_env(root / "env/backend.env")
+    if backend.get("AIPAY_TELEGRAM_UPSTREAM_ENABLED") == "true":
+        check(backend.get("AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET") and
+              backend["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET"] != backend.get("AIPAY_TELEGRAM_WEBHOOK_SECRET"),
+              "upstream fixture requires its own webhook secret")
+        for prefix, bot_id in (("AIPAY_TELEGRAM_", "10001"), ("AIPAY_TELEGRAM_UPSTREAM_", "10002")):
+            path = Path(backend.get(prefix + "BOT_TOKEN_FILE", ""))
+            if path.is_relative_to("/run/kaivo/inputs"):
+                path = root / "inputs/backend" / path.relative_to("/run/kaivo/inputs")
+            check(path.is_file() and path.read_text().strip().startswith(bot_id + ":"), "missing or incorrect mock bot identity")
+            route = backend.get(prefix + "WEBHOOK_PATH", "/telegram/webhook" if bot_id == "10001" else "/telegram/upstream/webhook")
+            check(urlsplit(backend.get(prefix + "WEBHOOK_URL", "")).path == route, "mock webhook path mismatch")
+        check(backend.get("AIPAY_TELEGRAM_API_BASE_URL") == "http://127.0.0.1:9081", "expected local Bot API fixture")
     payment_env = read_env(root / "env/payment.env")
     check(urlsplit(payment_env["AIPAY_PLUGIN_CALLBACK_URL"]).path == "/callback/{channel_code}"
           and payment_env["AIPAY_PLUGIN_CALLBACK_URL"].count("{channel_code}") == 1, "invalid callback template")

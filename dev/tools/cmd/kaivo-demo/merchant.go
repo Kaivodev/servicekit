@@ -30,6 +30,7 @@ func (d *driver) messages() []message {
 }
 
 type delivery struct {
+	Bot                   string `json:",omitempty"`
 	ID, After, Chat, User int64
 	Command               string
 	Date                  int64
@@ -48,8 +49,11 @@ func (d *driver) telegram(label string, chat int64, command func() string) messa
 	return d.deliver(label, merchantUser, chat, command)
 }
 func (d *driver) deliver(label string, user, chat int64, command func() string) message {
+	return d.deliverBot(merchantBot, label, user, chat, command)
+}
+func (d *driver) deliverBot(bot, label string, user, chat int64, command func() string) message {
 	require(user > 0 && (chat == user || chat < 0), "invalid Telegram sender or chat")
-	key := "telegram/" + d.scope + "/" + label
+	key := deliveryPrefix(bot) + "/" + d.scope + "/" + label
 	var saved message
 	if d.read(key+"/reply", &saved) {
 		return saved
@@ -60,9 +64,9 @@ func (d *driver) deliver(label string, user, chat int64, command func() string) 
 	pending := d.read(key, &t)
 	if pending && t.TOTPStep != 0 {
 		now := totpStep(time.Now())
-		if t.TOTPStep < now-iamTOTPSkewSteps || t.TOTPStep > now+iamTOTPSkewSteps {
+		if bot == upstreamBot || t.TOTPStep < now-iamTOTPSkewSteps || t.TOTPStep > now+iamTOTPSkewSteps {
 			// A crash can fall between the HTTP write and its checkpoint. Reconcile
-			// an expired pending update even if the write was never confirmed.
+			// without reusing an upstream TOTP, or an expired merchant TOTP.
 			if msg, found := d.checkExpiredDelivery(label, t); found {
 				d.put(key+"/reply", msg)
 				return msg
@@ -73,7 +77,7 @@ func (d *driver) deliver(label string, user, chat int64, command func() string) 
 		}
 	}
 	if !pending {
-		t = d.newDelivery(user, chat, command)
+		t = d.newBotDelivery(bot, user, chat, command)
 		d.put(key, t)
 	}
 	d.sendDelivery(env, key, &t, !pending)
@@ -95,14 +99,21 @@ func (d *driver) deliver(label string, user, chat int64, command func() string) 
 }
 
 func (d *driver) newDelivery(user, chat int64, command func() string) delivery {
+	return d.newBotDelivery(merchantBot, user, chat, command)
+}
+func (d *driver) newBotDelivery(bot string, user, chat int64, command func() string) delivery {
+	counter := "update_id"
+	if bot == upstreamBot {
+		counter = "upstream/update_id"
+	}
 	var serial int64
-	if !d.read("update_id", &serial) {
+	if !d.read(counter, &serial) {
 		// Backend keeps update digests for 24 hours, including across fresh driver states.
 		serial = time.Now().UnixMilli()
 	}
 	serial++
-	d.put("update_id", serial)
-	t := delivery{ID: serial, After: int64(len(d.messages())), Chat: chat, User: user}
+	d.put(counter, serial)
+	t := delivery{Bot: bot, ID: serial, After: int64(len(d.messages())), Chat: chat, User: user}
 	previous := d.commandTOTPStep
 	d.commandTOTPStep = &t.TOTPStep
 	defer func() { d.commandTOTPStep = previous }()
@@ -130,14 +141,15 @@ func (d *driver) sendDelivery(env map[string]string, key string, t *delivery, fi
 }
 
 func (d *driver) postTelegram(env map[string]string, t delivery, markSent func() error) {
-	route := env["AIPAY_TELEGRAM_WEBHOOK_PATH"]
-	if route == "" {
-		route = "/telegram/webhook"
-	}
+	route, secret := webhookSettings(env, t.Bot)
+	code := d.postWebhook(route, secret, t, markSent)
+	require(code == 200, "webhook delivery failed")
+}
+func (d *driver) postWebhook(route, secret string, t delivery, markSent func() error) int {
 	b := d.browser("merchant")
 	cmd := strings.Fields(t.Command)[0]
-	req := b.request("POST", route, "application/json", encoded(t.update()), map[string]string{"X-Telegram-Bot-Api-Secret-Token": env["AIPAY_TELEGRAM_WEBHOOK_SECRET"]})
-	if cmd == "/start" {
+	req := b.request("POST", route, "application/json", encoded(t.update()), map[string]string{"X-Telegram-Bot-Api-Secret-Token": secret})
+	if cmd == "/start" && botName(t.Bot) == merchantBot {
 		d.queueStart(t.User)
 	}
 	var code int
@@ -146,7 +158,7 @@ func (d *driver) postTelegram(env map[string]string, t delivery, markSent func()
 	} else {
 		code = b.sendTracked(req, route+" "+cmd, markSent)
 	}
-	require(code == 200, "webhook delivery failed")
+	return code
 }
 
 func (d *driver) deliveryReplies(t delivery) []message {
@@ -156,7 +168,7 @@ func (d *driver) deliveryReplies(t delivery) []message {
 		replyChat = t.User
 	}
 	for _, m := range d.messages() {
-		if m.ID > t.After && m.Chat == replyChat && !accountNoticeText(m.Text) {
+		if m.ID > t.After && m.Chat == replyChat && botName(m.Bot) == botName(t.Bot) && !accountNoticeText(m.Text) {
 			replies = append(replies, m)
 		}
 	}

@@ -199,3 +199,18 @@ ORDER BY w.code;
 | collection.sweeps、settlement.wallets、settlement.withdrawals、reconciliation.attestations | 这些流仍待生产端或消费端接线，阶段 2 演示覆盖模拟收款、预存及担保资金流 |
 
 验证机可用隔离实例设置 AIPAY_TEST_DATABASE_URL、AIPAY_TEST_REDIS_URL 执行 `make test-integration`。保留每个场景的两份报告和状态目录内对应服务的日志。
+
+## Merchant and upstream Telegram scenarios
+
+Use the two-bot backend, IAM binding migration 21 and payment seller-notice migration 28. Run `demo setup seller` on an upgraded stack to bind the existing demo seller. For a new stack, complete normal demo setup first. Setup registers the seller on the merchant bot, checks the upstream username and deep link returned by the seller portal, redeems the one-time code in the upstream private chat, then checks the portal binding. Repeated setup reads the current binding. A disabled upstream bot produces a skip note.
+
+Run a scenario with `python3 -B dev/native/stack.py demo run NAME`. Evidence goes to `demo/reports/NAME.json` and `.md`.
+
+| Name | Evidence |
+| --- | --- |
+| `two-bots` | Sends the same update ID to both webhooks and matches each bot's reply in the same chat. Checks crossed secrets return 401 and commands from the other bot get its help or refusal. A missing upstream `chat_member` subscription produces a 503 while the merchant bot replies. Clearing the fault restores the upstream webhook. Kubernetes records a skip for fault injection. |
+| `upstream-bot-bind` | Exercises the merchant hint, upstream redemption and spent-code refusal. Checks one global IAM identity, both bot bindings, portal and private unbind/rebind, group confirmation, a group balance query and private-only guidance. |
+| `upstream-bot-online` | Matches channel list and detail to payment's version. Verifies offline and online transitions and their payment audit source, checks stale versions and incorrect TOTP, and compares seller order revisions across both A111 confirmation prompts. |
+| `upstream-notices` | Joins sequenced payment events to sent backend delivery rows and private/group mock messages. Checks seller assignment, inventory cooldown, pending refund, opened and resolved dispute, and merchant payment and refund notices. Requires both payment notice switches. |
+
+The notices scenario uses a refundable 1.00 CNY form-md5 order and two rejected 100,000.00 CNY EPay creates. It checks the eligible channel, online state, markup and available inventory before testing the shortfall. The rejected creates leave no orders. The dispute refund closes the funded order and the driver checks the original balance baseline. The online scenario finishes with the channel online, and the binding scenario leaves the seller bound.

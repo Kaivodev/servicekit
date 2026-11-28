@@ -111,6 +111,8 @@ export KAIVO_STAGING_SEED="$PWD/.bin/kaivo-stagingseed"
 
 首次引导逐个应用 9 个 Secret 和 10 个 ConfigMap。sim 域的 `deposit-dataset/chain.json` 起初只有创世块，使 devchain 可在卖方登记前启动。重复引导会复用原私钥、凭据、签名生效时间、卖方审核资料和已初始化的行情。中断后可重跑，生成器从幸存副本补齐共享材料。 Conflicting public registries, EPay keys or query credentials stop generation with a redacted diagnostic on stderr and empty stdout. 已有公钥但对应私钥全部丢失时，需要恢复原私钥。请串行执行引导、行情更新和卖方 setup。
 
+The staging seed stores `bot-token` (merchant, ID 10001) and `upstream-bot-token` (upstream, ID 10002) in both `backend-private` and `demo-fixtures-private`. Each token pairs its ID with 32 random bytes encoded as unpadded base64url. Only `backend-private` holds the two webhook secrets, `telegram-webhook-secret` and `telegram-upstream-webhook-secret`. Replaying a merchant-only seed adds the upstream credentials and preserves existing values. Either copy can restore a missing token. Conflicting copies, malformed credentials or a shared webhook secret stop generation.
+
 启用 KMS 时，iam、ledger、reconciliation、payment 和 backend 各自用本服务的 ServiceAccount 在集群内的一次性 Job 中运行 `kaivo-stagingseed kms-export <service>`，其中 payment 导出事件签名公钥，backend 导出门户 Cookie 包裹密钥，iam 可按规格导出 EPay V2 平台公钥，供三个命名空间发布。`KAIVO_KMS_SPEC_FILE` 指向 deploy 提供的规格，`GOOGLE_APPLICATION_CREDENTIALS` 指向该服务的工作负载身份配置。Job 将签名公钥和经解包验证的包裹密钥写到标准输出。每个服务只生成一次，将结果保存为 `exports/<service>.json`，与规格 `keys.json` 一起保存在 deploy 仓库。本机引导时将 `KAIVO_STAGING_KMS_DIR` 指向这个目录即可离线合并。重复引导复用同一份导出。密钥轮换另行处理。
 
 行情使用刚结束的 UTC 分钟，同一分钟按来源去重。以下 Bash 命令只更新三个 ConfigMap 的四个行情键。单独的 field manager 接管这些键，保留同属 `payment-inputs` 的 `seller-reviews.json`。账本历史达到 64 KiB 或行情达到 1 MiB 限制时，先归档已完成分钟再刷新。
@@ -215,7 +217,7 @@ done
 
 ### 集群内夹具
 
-入口为 `/app/kaivo-demo serve-k8s [STATE_DIR]`。将 sim 域 `demo-fixtures-private/bot-token` 只读挂载到 `AIPAY_TELEGRAM_BOT_TOKEN_FILE` 指定的路径，供夹具启动和核验配置请求。`AIPAY_TELEGRAM_WEBHOOK_URL` 默认 `https://merchant.aipay.test/telegram/webhook`。
+Run `/app/kaivo-demo serve-k8s [STATE_DIR]`. Mount `demo-fixtures-private/bot-token` read-only at `AIPAY_TELEGRAM_BOT_TOKEN_FILE` and, for the upstream bot, `demo-fixtures-private/upstream-bot-token` at `AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE`. The fixtures use these tokens at startup and to verify configuration requests. The merchant webhook URL defaults to `https://merchant.aipay.test/telegram/webhook`.
 
 | 端口 | 行为 |
 |---|---|
@@ -484,3 +486,21 @@ dc down
 - 连续运行多个场景时，商户 `/start` 超过 IAM 每用户 5 分钟 3 次的注册限速而被拒。驱动现在按发送者排队，达到上限时打印预计等待时间。
 - `cancel` 的迟付一单原先在风控持有时就结束场景，随后自动放币，落进下一个场景的余额测量区间。现在迟付一单要等到放币；每个担保样本取余额基线前，也先等卖方和商户的在途持有归零，2 分钟不归零就停止并列出遗留订单。
 - 商户 bot 的 `/orders` 按订单 ID 升序、每页 20 条。演示商户累计超过 20 单后，新单不在第一页。驱动改为按商户单号在 payment 只读查到订单 ID，再用 `/order` 核对 bot 视图。
+
+## Local Telegram bots
+
+The stack requires the backend that verifies each bot with `getMe` and monitors its own webhook. Run the mock with `python3 -B dev/native/stack.py demo serve` for the native stack. Both mock tokens share the Bot API listener on port 9081. Its `getWebhookInfo` returns each bot's configured URL and the required `message`, `callback_query` and `chat_member` updates.
+
+| Backend setting | Merchant | Upstream |
+| --- | --- | --- |
+| Enable | `AIPAY_TELEGRAM_ENABLED` | `AIPAY_TELEGRAM_UPSTREAM_ENABLED` |
+| Token file | `AIPAY_TELEGRAM_BOT_TOKEN_FILE`, from `inputs/backend/bot-token` | `AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE`, from `inputs/backend/upstream-bot-token` |
+| Webhook secret | `AIPAY_TELEGRAM_WEBHOOK_SECRET` | `AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET` |
+| Webhook URL | `AIPAY_TELEGRAM_WEBHOOK_URL` | `AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_URL` |
+| Webhook path | `AIPAY_TELEGRAM_WEBHOOK_PATH`, default `/telegram/webhook` | `AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_PATH`, default `/telegram/upstream/webhook` |
+
+Native and Compose prepare generate mock identities with IDs 10001 and 10002, distinct webhook secrets and URLs under `https://merchant.aipay.test`. Upgrade prepared settings with native `demo-config` or Compose `dev/prepare.py --demo-config`. Existing tokens and secrets are reused. Payment enables `AIPAY_PAYMENT_SELLER_NOTICES_ENABLED` and `AIPAY_PAYMENT_REFUND_NOTICES_ENABLED`. The five-minute `AIPAY_PAYMENT_SELLER_LOW_INVENTORY_NOTICE_INTERVAL` is payment's minimum, allowing another shortfall sample after a short wait.
+
+In `demo/messages.json`, message IDs are one-based positions shared by both bots, including deleted messages. The `bot` field identifies the sender. Older records without it belong to the merchant bot. Each bot has its own update ID counter. For native monitor tests, `demo/bot-faults.json` can contain `{"upstream":{"drop_chat_member":true}}` or `{"upstream":{"wrong_url":true}}`. The fixture rereads it for each webhook-info request. Removing the bot's entry clears its fault. The local monitor interval is two seconds.
+
+For `serve-k8s`, mount the optional upstream mock token with `AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE`. Its URL defaults to `https://merchant.aipay.test/telegram/upstream/webhook`. The loopback control port uses the fixture's mounted tokens. The driver reads the upstream webhook secret through the backend Deployment's Secret reference when enabled. Merchant-only configurations and the Unix configuration socket remain supported. Scenario commands and evidence are described in the [demo guide](demo.md#merchant-and-upstream-telegram-scenarios).

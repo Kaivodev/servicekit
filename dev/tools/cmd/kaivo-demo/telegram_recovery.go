@@ -67,6 +67,9 @@ func (d *driver) queryBot(t delivery, command, why string) message {
 }
 
 func (d *driver) checkExpiredDelivery(label string, t delivery) (message, bool) {
+	if t.Bot == upstreamBot {
+		return d.reconcileChannelDelivery(t)
+	}
 	fields := strings.Fields(t.Command)
 	require(len(fields) > 0, "empty Telegram command for label "+label)
 	cmd := fields[0]

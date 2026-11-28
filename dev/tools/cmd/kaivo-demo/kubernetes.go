@@ -149,6 +149,9 @@ func (k *kubeEnvironment) env(service string) map[string]string {
 	m := k.data(ns, "configmap", service+"-config")
 	if service == "backend" {
 		m["AIPAY_TELEGRAM_WEBHOOK_SECRET"] = string(k.field(ns, "secret", "backend-private", "telegram-webhook-secret"))
+		if upstreamEnabled(m) {
+			m["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET"] = k.upstreamWebhookSecret(ns)
+		}
 	}
 	k.configs[service] = m
 	return m
@@ -346,7 +349,11 @@ func (k *kubeEnvironment) mailBody(recipient, subject string) []byte {
 
 func (k *kubeEnvironment) syncMerchantKeys() {
 	token := k.field(k.namespaces["business"], "secret", "backend-private", "bot-token")
-	cfg := fixtureConfig{Webhook: k.env("backend")["AIPAY_TELEGRAM_WEBHOOK_URL"]}
+	env := k.env("backend")
+	cfg := fixtureConfig{Webhook: env["AIPAY_TELEGRAM_WEBHOOK_URL"]}
+	if upstreamEnabled(env) {
+		cfg.UpstreamWebhook = env["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_URL"]
+	}
 	for path, dest := range map[string]*json.RawMessage{"merchant-key.json": &cfg.V1, "merchant-v2.json": &cfg.V2} {
 		b, e := os.ReadFile(filepath.Join(k.dir, path))
 		if os.IsNotExist(e) {

@@ -26,7 +26,7 @@ var testTime = time.Date(2026, 11, 19, 12, 30, 10, 765000123, time.UTC)
 
 // Keep the consumer contract independent of the producer's inventory.
 var contract = map[objectID]string{
-	{"kaivo-business", "Secret", "backend-private"}:                "bot-token epay.der portal-cookie-key telegram-webhook-secret",
+	{"kaivo-business", "Secret", "backend-private"}:                "bot-token epay.der portal-cookie-key telegram-upstream-webhook-secret telegram-webhook-secret upstream-bot-token",
 	{"kaivo-business", "Secret", "iam-private"}:                    "data-key epay.der sealer.key signing.pem",
 	{"kaivo-business", "Secret", "payment-private"}:                "epay.der signing.pem",
 	{"kaivo-ledger", "Secret", "ledger-private"}:                   "report.pem signing.pem",
@@ -34,7 +34,7 @@ var contract = map[objectID]string{
 	{"kaivo-reconciliation", "Secret", "reconciliation-handoff"}:   "epay.json query.json",
 	{"kaivo-sim", "ConfigMap", "deposit-dataset"}:                  "chain.json",
 	{"kaivo-sim", "Secret", "collection-private"}:                  "collection.jwks signing.pem",
-	{"kaivo-sim", "Secret", "demo-fixtures-private"}:               "bot-token",
+	{"kaivo-sim", "Secret", "demo-fixtures-private"}:               "bot-token upstream-bot-token",
 	{"kaivo-sim", "Secret", "upstream-sim-private"}:                "config.json",
 	{"kaivo-business", "ConfigMap", "backend-inputs"}:              "bot-api-base-url",
 	{"kaivo-business", "ConfigMap", "iam-inputs"}:                  "routes.json signer-valid-from",
@@ -196,10 +196,20 @@ func checkKeys(t *testing.T, c cluster) {
 	if len(raw(t, c, iamPrivate, "sealer.key")) != 32 || !encoded32(base64.StdEncoding, raw(t, c, iamPrivate, "data-key")) {
 		t.Fatal("invalid IAM sealer or data key")
 	}
-	bot := raw(t, c, backendPrivate, "bot-token")
-	if raw(t, c, fixturePrivate, "bot-token") != bot || !strings.HasPrefix(bot, "10001:") || !encoded32(base64.RawURLEncoding, strings.TrimPrefix(bot, "10001:")) ||
-		!encoded32(base64.RawURLEncoding, raw(t, c, backendPrivate, "portal-cookie-key")) || !encoded32(base64.RawURLEncoding, raw(t, c, backendPrivate, "telegram-webhook-secret")) {
-		t.Fatal("invalid backend development credentials")
+	for name, prefix := range map[string]string{"bot-token": "10001:", "upstream-bot-token": "10002:"} {
+		token := raw(t, c, backendPrivate, name)
+		suffix, ok := strings.CutPrefix(token, prefix)
+		if !ok || !encoded32(base64.RawURLEncoding, suffix) || raw(t, c, fixturePrivate, name) != token {
+			t.Fatalf("invalid or unpaired %s", name)
+		}
+	}
+	for _, name := range []string{"portal-cookie-key", "telegram-webhook-secret", "telegram-upstream-webhook-secret"} {
+		if !encoded32(base64.RawURLEncoding, raw(t, c, backendPrivate, name)) {
+			t.Fatalf("invalid %s", name)
+		}
+	}
+	if raw(t, c, backendPrivate, "telegram-webhook-secret") == raw(t, c, backendPrivate, "telegram-upstream-webhook-secret") {
+		t.Fatal("bots share a webhook secret")
 	}
 	checkPair(t, c)
 }
@@ -237,6 +247,10 @@ func TestBootstrapAndReplay(t *testing.T) {
 	checkInventory(t, c, contract)
 	checkKeys(t, c)
 	routes := map[string]string{
+		"GET /api/v1/seller/telegram/binding":                                  "iam.profile.read",
+		"DELETE /api/v1/seller/telegram/binding":                               "iam.profile.manage",
+		"POST /upstream-bot/channels/:id/online":                               "payment.channel.online",
+		"GET /upstream-bot/balance":                                            "ledger.balance.read",
 		"POST /api/v1/platform/channel-accounts/credentials":                   "payment.channel.manage",
 		"GET /api/v1/platform/orders/:order_id/forced-close":                   "payment.order.force_close.read",
 		"POST /api/v1/platform/orders/:order_id/forced-close-requests":         "payment.order.force_close.submit",
@@ -295,8 +309,8 @@ func TestBootstrapAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkRoutes(decoded[[]map[string]any](t, string(portal)), 188)
-	checkRoutes(decoded[[]map[string]any](t, raw(t, c, iamInputs, "routes.json")), 200)
+	checkRoutes(decoded[[]map[string]any](t, string(portal)), 202)
+	checkRoutes(decoded[[]map[string]any](t, raw(t, c, iamInputs, "routes.json")), 214)
 	calls, err := os.ReadFile(os.Getenv("SEED_TEST_CALLS"))
 	if err != nil || !slices.Equal(strings.Fields(string(calls)), []string{business, ledger, recon, sim}) {
 		t.Fatal("wrong kubectl namespaces")
@@ -323,6 +337,27 @@ func TestBootstrapAndReplay(t *testing.T) {
 	replay := generate(t, c, testTime.Add(time.Hour))
 	if !reflect.DeepEqual(c, replay) {
 		t.Fatal("bootstrap replaced existing data or lost resourceVersion")
+	}
+}
+
+func TestUpgradeMerchantOnlySeed(t *testing.T) {
+	setupKubectl(t)
+	legacy := generate(t, nil, testTime)
+	delete(legacy[backendPrivate].Data, "upstream-bot-token")
+	delete(legacy[fixturePrivate].Data, "upstream-bot-token")
+	delete(legacy[backendPrivate].Data, "telegram-upstream-webhook-secret")
+
+	next := generate(t, legacy, testTime.Add(time.Hour))
+	checkInventory(t, next, contract)
+	checkKeys(t, next)
+	if !reflect.DeepEqual(next, generate(t, next, testTime.Add(2*time.Hour))) {
+		t.Fatal("replay changed the upgraded seed")
+	}
+	delete(next[backendPrivate].Data, "upstream-bot-token")
+	delete(next[fixturePrivate].Data, "upstream-bot-token")
+	delete(next[backendPrivate].Data, "telegram-upstream-webhook-secret")
+	if !reflect.DeepEqual(legacy, next) {
+		t.Fatal("upstream bot upgrade changed existing materials")
 	}
 }
 
@@ -376,7 +411,8 @@ func TestPartialApplication(t *testing.T) {
 	}{
 		{"simulator alone", []objectID{simPrivate}},
 		{"handoff alone", []objectID{handoff}},
-		{"fixture token alone", []objectID{fixturePrivate}},
+		{"fixture tokens alone", []objectID{fixturePrivate}},
+		{"backend tokens alone", []objectID{backendPrivate}},
 		{"EPay surviving in IAM", []objectID{iamPrivate}},
 		{"registry and all source keys", []objectID{registries[1], iamPrivate, paymentPrivate, ledgerPrivate, reconPrivate, collectionPrivate}},
 	} {
@@ -434,6 +470,28 @@ func TestRejectConflict(t *testing.T) {
 		}},
 		{"collection private missing", func(c cluster) { delete(c, collectionPrivate) }},
 		{"fixture token mismatch", func(c cluster) { c[fixturePrivate].Data["bot-token"] = other[fixturePrivate].Data["bot-token"] }},
+		{"upstream fixture token mismatch", func(c cluster) {
+			c[fixturePrivate].Data["upstream-bot-token"] = other[fixturePrivate].Data["upstream-bot-token"]
+		}},
+		{"identical bot tokens", func(c cluster) {
+			for _, id := range []objectID{backendPrivate, fixturePrivate} {
+				c[id].Data["upstream-bot-token"] = c[id].Data["bot-token"]
+			}
+		}},
+		{"identical webhook secrets", func(c cluster) {
+			c[backendPrivate].Data["telegram-upstream-webhook-secret"] = c[backendPrivate].Data["telegram-webhook-secret"]
+		}},
+		{"malformed upstream webhook secret", func(c cluster) {
+			c[backendPrivate].Data["telegram-upstream-webhook-secret"] = base64.StdEncoding.EncodeToString([]byte("secret-in-webhook"))
+		}},
+		{"malformed merchant token in backend", func(c cluster) {
+			delete(c[fixturePrivate].Data, "bot-token")
+			c[backendPrivate].Data["bot-token"] = base64.StdEncoding.EncodeToString([]byte("10001:secret-in-token"))
+		}},
+		{"malformed upstream token in fixtures", func(c cluster) {
+			delete(c[backendPrivate].Data, "upstream-bot-token")
+			c[fixturePrivate].Data["upstream-bot-token"] = base64.StdEncoding.EncodeToString([]byte("10002:secret-in-token"))
+		}},
 		{"lost signer", func(c cluster) { delete(c, iamPrivate) }},
 		{"lost RSA", func(c cluster) {
 			for _, id := range []objectID{backendPrivate, iamPrivate, paymentPrivate} {
