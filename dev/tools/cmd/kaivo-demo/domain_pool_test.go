@@ -148,7 +148,7 @@ func TestDomainPoolActivation(t *testing.T) {
 	addr := d.addresses()
 	addr.admin = strings.TrimPrefix(srv.URL, "http://")
 	addr.public = addr.admin
-	d.poolPublicAddr = addr.public
+	d.setNativePool(addr.public)
 	d.demoEnvironment = cashierTestEnvironment{d.demoEnvironment, addr}
 	for _, name := range []string{"operations", "approver1", "approver2"} {
 		d.browser(name).addr = addr.admin
@@ -222,7 +222,7 @@ func TestPoolCashierAndErrors(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	d.poolPublicAddr = d.addresses().public
+	d.setNativePool(d.addresses().public)
 	d.origins = readPortalOrigins(nil)
 	b := d.browser("operations")
 	b.addr = d.addresses().public

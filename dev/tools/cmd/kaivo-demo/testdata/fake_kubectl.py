@@ -47,6 +47,9 @@ elif verb == "port-forward":
         listeners.append(sock)
         print(f"Forwarding from 127.0.0.1:{local} -> {remote}", flush=True)
     time.sleep(90)
+elif verb == "exec":
+    assert args == ["deployment/backend", "-c", "backend", "--", "cat", "--", "/custom/pool.json"]
+    sys.stdout.buffer.write((root / (ns + "_mounted_pool.json")).read_bytes())
 elif verb == "get":
     if args[0] == "deployment":
         spec = json.loads((Path(__file__).parent / "deployment.json").read_text().replace('"iam"', json.dumps(args[1])))
@@ -62,7 +65,7 @@ elif verb == "get":
         print(json.dumps({"data":{"AIPAY_TELEGRAM_WEBHOOK_URL":"https://merchant.aipay.test/telegram/webhook"}}))
     elif args[0] == "configmap" and args[1] in ("ledger-config", "payment-config", "reconciliation-config"):
         print(json.dumps({"data":{"AIPAY_ENVIRONMENT":os.getenv("TEST_STAGE_ENV", "development")}}))
-    elif args[0] == "configmap" and args[1] in ("payment-inputs", "deposit-dataset", "reconciliation-deposits"):
+    elif args[0] == "configmap" and args[1] in ("payment-inputs", "deposit-dataset", "reconciliation-deposits", "domain-pool"):
         path = cm_path(args[1])
         if path.exists():
             print(path.read_text())

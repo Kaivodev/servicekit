@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -41,7 +42,7 @@ type cashierPage struct{ origin, token string }
 
 func (d *driver) buyerToken(link string) (cashierPage, bool) {
 	origin, token, ok := cashierLinkParts(link)
-	return cashierPage{origin, token}, ok && (origin == d.origins.cashier || d.poolPublicAddr != "" && (origin == "https://"+poolPay || origin == "https://"+poolPay2))
+	return cashierPage{origin, token}, ok && (origin == d.origins.cashier || slices.Contains(d.pool.cashierOrigins, origin))
 }
 
 func (d *driver) cashierPage(link string) cashierPage {
@@ -76,7 +77,7 @@ func (d *driver) cashierRequest(ctx context.Context, method, path string, page c
 	} else {
 		req.Header.Set("Authorization", "Bearer "+page.token)
 	}
-	if method == http.MethodPost && d.poolPublicAddr != "" && origin == "" {
+	if method == http.MethodPost && len(d.pool.cashierOrigins) > 0 && origin == "" {
 		origin = page.origin
 	}
 	if origin != "" {

@@ -119,7 +119,8 @@ type driver struct {
 	origins                portalOrigins
 	output                 string
 	liveEPay               bool
-	poolPublicAddr         string
+	pool                   poolHosts
+	poolPublicAddr         string // Native public listener override.
 	data                   map[string]json.RawMessage
 	history                report
 	active                 *result

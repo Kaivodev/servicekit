@@ -61,10 +61,7 @@ func (d *driver) signedEPay(version, path string, v url.Values) (int, object) {
 	d.signEPay(version, v)
 	b := d.browser("merchant")
 	req := b.request("POST", path, "application/x-www-form-urlencoded", form(v), nil)
-	if d.poolPublicAddr != "" {
-		req.Host = poolAPI
-	}
-	code, body := b.send(req, path)
+	code, body, _ := b.sendEPay(req, path, "")
 	var r object
 	decode(body, &r)
 	if version == "v2" {

@@ -30,12 +30,7 @@ func (d *driver) submitEPayAt(ctx context.Context, proto, host string, params ur
 	} else {
 		req = b.request(http.MethodPost, path, "application/x-www-form-urlencoded", form(params), nil)
 	}
-	if host != "" {
-		req.Host = host
-	} else if d.poolPublicAddr != "" {
-		req.Host = poolAPI
-	}
-	status, _, headers := b.sendWithHeaders(req.WithContext(ctx), path)
+	status, _, headers := b.sendEPay(req.WithContext(ctx), path, host)
 	return status, headers.Get("Location")
 }
 
@@ -70,7 +65,7 @@ func (d *driver) checkCashierRefusals(page cashierPage) {
 }
 
 func (d *driver) runCashierSubmit() {
-	require(d.poolPublicAddr != "" || d.origins.cashier != "", "cashier-submit requires a prepared AIPAY_CASHIER_ORIGIN")
+	require(len(d.pool.cashierOrigins) > 0 || d.origins.cashier != "", "cashier-submit requires a prepared AIPAY_CASHIER_ORIGIN or domain pool")
 	for _, proto := range []string{"v1", "v2"} {
 		t := d.trade(proto, proto)
 		key := d.scope + "/" + t.name

@@ -394,7 +394,13 @@ else:
             setup = [driver, root, cfg.LIBRARY, "setup", "registry"]
             for pool in (False, True, True):
                 if pool:
-                    backend["AIPAY_INGRESS_DOMAIN_POOL_FILE"] = str(root / "inputs/backend/domain-pool.json")
+                    # The driver reads the pool file named in backend.env, as backend does.
+                    pool_file = root / "inputs/backend/domain-pool.json"
+                    pool_file.parent.mkdir(parents=True, exist_ok=True)
+                    cfg.dump(pool_file, {"schema": 1, "environment": "local", "edges": {"main": {"addresses": ["127.0.0.1"]}},
+                                         "domains": [{"host": "api.aipay.test", "kind": "api", "serial": 1, "edge": "main", "initial_weight": 100},
+                                                     {"host": "pay.aipay.test", "kind": "cashier", "serial": 1, "edge": "main", "initial_weight": 100}]})
+                    backend["AIPAY_INGRESS_DOMAIN_POOL_FILE"] = str(pool_file)
                 cfg.save_env(root / "env/backend.env", backend)
                 subprocess.run(setup, cwd=root, env=os.environ | {"AIPAY_DEMO_TARGET": "native"},
                                check=True, stdout=subprocess.PIPE)

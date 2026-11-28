@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "environment": "local",
+  "edges": {
+    "main": {
+      "addresses": [
+        "127.0.0.1"
+      ]
+    }
+  },
+  "domains": [
+    {
+      "host": "api.aipay.test",
+      "kind": "api",
+      "serial": 1,
+      "edge": "main",
+      "initial_weight": 100
+    },
+    {
+      "host": "api2.aipay.test",
+      "kind": "api",
+      "serial": 1,
+      "edge": "main"
+    },
+    {
+      "host": "pay.aipay.test",
+      "kind": "cashier",
+      "serial": 1,
+      "edge": "main",
+      "initial_weight": 100
+    },
+    {
+      "host": "pay2.aipay.test",
+      "kind": "cashier",
+      "serial": 1,
+      "edge": "main"
+    }
+  ]
+}
