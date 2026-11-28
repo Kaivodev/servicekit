@@ -5,22 +5,28 @@ import (
 	"time"
 )
 
-func (d *driver) submitLedgerExit(b *browser, label, episodeReason string, c portalCommand) ledgerProposal {
+func (d ledgerControl) submitLedgerExit(b *browser, label, episodeScope, episodeReason string, c portalCommand) ledgerProposal {
 	reply := b.submitLedgerCommand(c)
 	requestID := str(obj(reply["approval_request"]), "id")
 	// Submission may cut a due checkpoint. Read the immutable snapshot for this
 	// request instead of sampling a moving head before or after the self-check.
-	rows := d.rows("ledger", "ledger_read_only_exit_requests", `SELECT head_seq, encode(head_hash,'hex') AS head_hash, last_checkpoint_id
+	rows := d.rows("ledger", "ledger_read_only_exit_requests", `SELECT read_only_version, head_seq, encode(head_hash,'hex') AS head_hash, last_checkpoint_id
 		FROM ledger_read_only_exit_requests WHERE request_id=$1`, requestID)
 	require(len(rows) == 1, "missing ledger exit snapshot")
 	expected := rows[0]
+	var version int64
+	if d.read(episodeScope+"/episode_version", &version) {
+		require(num(expected, "read_only_version") == version, "new exit request belongs to a different episode version")
+	}
+	delete(expected, "read_only_version")
 	expected["note"] = c.body["note"]
 	expected["read_only_reason"] = episodeReason
-	expected["read_only_since"] = d.required(d.scope + "/since")
+	expected["read_only_since"] = d.required(episodeScope + "/since")
 	return d.recordLedgerProposal(label, b.name, "read_only_exit", 2, reply, expected)
 }
 
 func (d *driver) runLedgerReadOnlyExit() {
+	control := d.ledgerControl()
 	risk, third := d.browser("risk"), d.browser("approver3")
 	first, second := d.browser("approver1"), d.browser("approver2")
 	status := func() object { return risk.api("GET", exitPath, "", nil) }
@@ -46,7 +52,7 @@ func (d *driver) runLedgerReadOnlyExit() {
 
 	c := exitCommand(d.key(d.scope+"/risk"), "Reconciled the journal and verified the drill")
 	d.step("Submit and replay the risk exit request", func() {
-		p := d.submitLedgerExit(risk, risk.name, "dev_drill:drill", c)
+		p := control.submitLedgerExit(risk, risk.name, d.scope, "dev_drill:drill", c)
 		replay := risk.apiGrant("POST", c.path, c.key, c.body, risk.grant(c))
 		replayedID := str(obj(replay["approval_request"]), "id")
 		require(replayedID == p.ID, "exit replay returned a different request")
@@ -56,7 +62,7 @@ func (d *driver) runLedgerReadOnlyExit() {
 	})
 	p := d.ledgerProposal("risk")
 	d.step("Reject self-approval of an exit", func() {
-		own := d.submitLedgerExit(third, third.name, "dev_drill:drill", exitCommand(d.key(d.scope+"/approver3"), "Independently reviewed the drill"))
+		own := control.submitLedgerExit(third, third.name, d.scope, "dev_drill:drill", exitCommand(d.key(d.scope+"/approver3"), "Independently reviewed the drill"))
 		require(own.ID != p.ID, "expected distinct exit requests")
 		d.expectLedgerRefusal("self_approval", own.path(exitPath), "APPROVAL_SELF_APPROVAL", func() {
 			own.approve(third, exitPath, "self")

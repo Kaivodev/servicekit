@@ -362,7 +362,14 @@ func TestLedgerStaffPreambleAndCompletion(t *testing.T) {
 	} {
 		t.Run(tc.scenario, func(t *testing.T) {
 			root := t.TempDir()
-			d := newDriver(root, "", tc.scenario)
+			driverForRun := func() *driver {
+				d := newDriver(root, "", tc.scenario)
+				if tc.scenario == ledgerApprovalsInbox {
+					d.demoEnvironment = &inboxFixture{demoEnvironment: d.demoEnvironment, ledgerControl: d.ledgerControl(), t: t, mode: "normal"}
+				}
+				return d
+			}
+			d := driverForRun()
 			for _, n := range tc.staff {
 				cookie := "__Host-kaivo_platform_session"
 				if n == "seller" {
@@ -386,14 +393,21 @@ func TestLedgerStaffPreambleAndCompletion(t *testing.T) {
 				}
 			}
 			d.run(tc.scenario)
-			resumed := newDriver(root, "", tc.scenario)
+			resumed := driverForRun()
 			var finished bool
-			if !resumed.read("finished/"+tc.scenario, &finished) || !finished {
+			if !resumed.read("finished/"+d.scope, &finished) || !finished {
 				t.Fatal("missing finished checkpoint")
 			}
 			resumed.run(tc.scenario)
-			if calls != 1 {
-				t.Fatal("completed scenario ran again")
+			wantCalls := 1
+			if tc.scenario == ledgerApprovalsInbox {
+				wantCalls = 2
+				if resumed.scope == d.scope {
+					t.Fatal("finished inbox reused its old scope")
+				}
+			}
+			if calls != wantCalls {
+				t.Fatalf("ran scenario %d times, want %d", calls, wantCalls)
 			}
 		})
 	}

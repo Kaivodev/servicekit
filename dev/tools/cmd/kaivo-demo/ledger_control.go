@@ -43,6 +43,9 @@ func (b *browser) submitLedgerWith(c portalCommand, grant func(portalCommand) st
 		b.d.trace("Verified 428 command digest " + hex.EncodeToString(digest))
 		return grant(c)
 	})
+	if b.d.history.Scenario == ledgerApprovalsInbox {
+		b.rememberInboxSubmission(c, reply)
+	}
 	b.d.evidence("reauthentication", object{"bound_command_sha256": hex.EncodeToString(c.digest[:]), "challenged_428": challenged})
 	return reply
 }

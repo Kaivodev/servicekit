@@ -130,9 +130,14 @@ func checkInboxDetail(view object, p ledgerProposal, kind string, adjustment *le
 }
 
 func (d *driver) runLedgerApprovalsInbox() {
+	d.ledgerControl().runInbox()
+}
+
+func (d ledgerControl) runInbox() {
+	d.preflightInbox()
 	first, second := d.browser("approver1"), d.browser("approver2")
 	finance, risk := d.browser("finance"), d.browser("risk")
-	input := usdtAdjustment("Reconcile platform capital", fundsLoss, "platform_capital:USDT", 1)
+	input := usdtAdjustment(inboxAdjustmentReason, fundsLoss, "platform_capital:USDT", 1)
 	input.files = adjustmentEvidence()
 	d.step("Read all three approval sources", func() {
 		sources := obj(first.api("GET", "/approvals", "", nil)["sources"])
@@ -151,17 +156,19 @@ func (d *driver) runLedgerApprovalsInbox() {
 		d.checkLedgerApproval(h, h.approve(first, adjustmentPath, "approve"), 1, "pending")
 	})
 	h := d.ledgerProposal("H")
+	defer d.cleanupInboxOnFailure()
 	d.step("Enter the inbox read-only episode", func() {
+		d.put(inboxEpisodeScope, d.scope)
 		var drill object
 		decode(d.owner("ledger", "AIPAY_DATABASE_URL", "dev", "enter-read-only", "--reason", "inbox"), &drill)
-		require(drill["mode"] == "read_only" && drill["reason"] == "dev_drill:inbox", "unexpected read-only episode")
+		require(drill["mode"] == "read_only" && drill["reason"] == inboxEpisodeReason, "unexpected read-only episode")
 		d.put(d.scope+"/since", str(drill, "since"))
 		d.put(d.scope+"/episode_version", num(drill, "version"))
 		d.evidence("episode", drill)
 	})
 	d.step("Verify adjustment writes and reads in read-only mode", func() {
 		other := input
-		other.reason = "Submit during the inbox episode"
+		other.reason = inboxRefusalReason
 		c := other.command(d.key(d.scope + "/read-only"))
 		d.expectLedgerRefusal("submit", c.path, "READ_ONLY", func() { finance.submitLedgerCommand(c) }, 409)
 		d.expectLedgerRefusal("approval", h.path(adjustmentPath), "READ_ONLY", func() { h.approve(second, adjustmentPath, "read-only") }, 409)
@@ -169,23 +176,20 @@ func (d *driver) runLedgerApprovalsInbox() {
 		d.evidence("read_as_of", view["as_of"])
 	})
 	d.step("Request read-only exit E", func() {
-		c := exitCommand(d.key(d.scope+"/E"), "Verified the journal for the inbox drill")
-		d.submitLedgerExit(risk, "E", "dev_drill:inbox", c)
+		c := exitCommand(d.key(d.scope+"/E"), inboxExitNote)
+		d.submitLedgerExit(risk, "E", d.scope, inboxEpisodeReason, c)
 	})
 	d.step("Record current-period carryover F", func() {
 		period := d.value(d.scope+"/period", func() string {
 			return time.Now().In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01")
 		})
-		c := carryoverCommand(d.key(d.scope+"/F"), period, "unmatched_receipts:USDT:BSC", -7, "Reviewed unmatched receipts for the inbox drill")
+		c := carryoverCommand(d.key(d.scope+"/F"), period, inboxCarryoverAccount, d.inboxCarryoverUnits(period), inboxCarryoverReason)
 		d.recordLedgerProposal("F", finance.name, "carryover", 1, finance.submitLedgerCommand(c), maps.Clone(c.body))
 	})
 	d.step("Request USD rate policy G at the effective threshold", func() {
 		current := risk.api("GET", ratePolicyPath, "", nil)
-		var version uint64
-		if current["current"] != nil {
-			version = ledgerUint(obj(current["current"]), "version")
-		}
-		c := ratePolicyCommand(d.key(d.scope+"/G"), version, ledgerUint32(current, "effective_ppm"), "Retain the effective USD threshold")
+		version := currentPolicyVersion(current)
+		c := ratePolicyCommand(d.key(d.scope+"/G"), version, ledgerUint32(current, "effective_ppm"), inboxPolicyReason)
 		expected := maps.Clone(c.body)
 		expected["version"] = version + 1
 		expected["ceiling_ppm"] = current["ceiling_ppm"]

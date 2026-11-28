@@ -706,6 +706,11 @@ func (d *driver) releasedTrade(copies int) {
 
 func (d *driver) run(s string) {
 	var complete bool
+	if s == ledgerApprovalsInbox {
+		d.selectInboxRun()
+		// An unrelated staff login failure must not strand a crashed drill.
+		d.ledgerControl().recoverInterruptedInbox()
+	}
 	if s == domainPoolScenario {
 		require(d.poolPublicAddr != "", "domain-pool requires native prepare or demo-config --domain-pool")
 		// Keep the same private write checkpoints until restoration succeeds.
