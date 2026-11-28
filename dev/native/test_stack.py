@@ -283,6 +283,19 @@ class Configuration(unittest.TestCase):
                     digest.update(path.name.encode() + b"\0" + original.replace(os.fsencode(root), b"STATE") + b"\0")
                 self.assertEqual(digest.hexdigest(), expected)
 
+    def test_stack_config_runs_alone(self):
+        # deploy's staging generator copies only this file from the pinned
+        # checkout and reads its constants with runpy in isolated mode.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "dev/stack_config.py"
+            source.parent.mkdir()
+            source.write_bytes(Path(cfg.__file__).read_bytes())
+            code = ("import json,runpy,sys; config=runpy.run_path(sys.argv[1]); "
+                    "print(json.dumps(sorted(k for k in ('PEERS','PORTS','CACHE_DB','OWNERS','APP_ROLES') if k in config)))")
+            out = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(source)],
+                                 capture_output=True, text=True, check=True, cwd=tmp).stdout
+            self.assertEqual(json.loads(out), ["APP_ROLES", "CACHE_DB", "OWNERS", "PEERS", "PORTS"])
+
     def test_portal_origins(self):
         platform, seller = "AIPAY_DEV_PLATFORM_ORIGIN", "AIPAY_DEV_SELLER_ORIGIN"
         cashier = "AIPAY_DEV_CASHIER_ORIGIN"
