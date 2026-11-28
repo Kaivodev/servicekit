@@ -38,7 +38,7 @@ func (t tradeRun) openMismatch() string {
 		detail := d.browser("risk").api("GET", t.orderPath("amount-mismatch"), "", nil)
 		c := obj(detail["mismatch_case"])
 		require(c["case_id"] == row["case_id"] && c["state"] == "open" && c["source"] == "query" && c["order_id"] == t.order, "mismatch detail does not match the stopped query")
-		t.merchantUnpaid()
+		t.merchantPending()
 		d.evidence("case_id", c["case_id"])
 		d.evidence("query_amount_minor", observedMinor)
 	})

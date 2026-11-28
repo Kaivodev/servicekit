@@ -155,10 +155,20 @@ func (t tradeRun) scenarioPath() string {
 	return "/__test/scenarios/" + simulatorAccount(t.channel) + "/" + t.order
 }
 
+// Once a mismatch refund exists, payment projects the unverified order as
+// PENDING and EPay reports it unpaid, also while refunding and after refund.
 func (t tradeRun) merchantUnpaid() {
 	query := t.d.epay("v2", "/api/pay/query", map[string][]string{"out_trade_no": {t.number}})
 	require(query["out_trade_no"] == t.number && num(query, "status") == 0, "merchant query reported a paid order")
 	t.d.evidence("merchant_status", query["status"])
+}
+
+// An open case has no refund yet. The upstream status stays UNKNOWN, so the
+// signed EPay query reports the result as pending and carries no paid status.
+func (t tradeRun) merchantPending() {
+	_, query := t.d.signedEPay("v2", "/api/pay/query", map[string][]string{"out_trade_no": {t.number}})
+	require(num(query, "code") == -1 && query["msg"] == "结果待确认" && query["status"] == nil, fmt.Sprintf("merchant query for the stopped order returned code %v and %q", query["code"], query["msg"]))
+	t.d.evidence("merchant_query", query["msg"])
 }
 
 func requireRecoveryApproval(r object, kind, order, requester string) object {
