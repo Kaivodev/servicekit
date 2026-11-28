@@ -32,7 +32,7 @@ func sellerHolds(seller object) []string {
 	var holds []string
 	for _, key := range []string{"risk_held_usdt_micro", "order_escrow_usdt_micro", "refund_reserved_usdt_micro", "payout_in_flight_usdt_micro"} {
 		if n := units(seller, key); n != 0 {
-			holds = append(holds, fmt.Sprintf("卖方 %s=%d", key, n))
+			holds = append(holds, fmt.Sprintf("seller %s=%d", key, n))
 		}
 	}
 	return holds
@@ -43,16 +43,16 @@ func (b accountBalances) merchantHolds() []string {
 	for _, field := range []string{"订单担保冻结", "风控冻结", "退款预留", "出款在途"} {
 		amount := capture(`(?m)^`+field+` (`+usdtAmount+`)$`, b.merchant)
 		if micro(amount) != 0 {
-			holds = append(holds, "商户 "+field+" "+amount+" USDT")
+			holds = append(holds, "merchant "+field+" "+amount+" USDT")
 		}
 	}
 	m := pendingReleaseLine.FindStringSubmatch(b.merchant)
-	require(m != nil, "商户待释放金额或笔数格式错误")
+	require(m != nil, "invalid amount or count pending release for merchant")
 	micro(m[1])
 	count, err := strconv.ParseUint(m[2], 10, 64)
-	require(err == nil, "商户待释放笔数格式错误")
+	require(err == nil, "invalid count pending release for merchant")
 	if count != 0 {
-		holds = append(holds, "商户 "+m[0])
+		holds = append(holds, "merchant "+m[0])
 	}
 	return holds
 }

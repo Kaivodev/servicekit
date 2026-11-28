@@ -211,7 +211,7 @@ func (t tradeRun) baseline() {
 		d.put("balances/"+k, snap)
 		d.evidence("before", snap)
 		if !d.native() && units(obj(snap["seller_portal"]), "available_usdt_micro") == 0 {
-			stop("缺样本：卖方可用 USDT 为零；请核对 setup seller 的正常预存步骤")
+			stop("缺样本：the seller has no available USDT. Check the standard deposit step in setup seller")
 		}
 	})
 }
@@ -369,7 +369,7 @@ func (t tradeRun) finish(released bool) object {
 
 func checkBalanceDelta(before, after object, seller, merchant, fees int64) {
 	require(num(after, "seller")-num(before, "seller") == seller && num(after, "merchant")-num(before, "merchant") == merchant &&
-		num(after, "ledger_fee_accounts")-num(before, "ledger_fee_accounts") == fees, "卖方可用、商户可用或三项费用余额变化不符")
+		num(after, "ledger_fee_accounts")-num(before, "ledger_fee_accounts") == fees, "unexpected change in the seller's available balance, the merchant's available balance or the total balance of the three fee accounts")
 }
 func (t tradeRun) release() object { return t.releaseStep(true) }
 
@@ -612,7 +612,7 @@ func (t tradeRun) registerDispute(after bool) {
 			h := d.ledgerTrade(t.order)
 			d.evidence("登记前的订单担保", h)
 			if after {
-				require(h["status"] == "RELEASED" && num(h, "released_seq") > 0, "登记放币后争议需要已放币的原单")
+				require(h["status"] == "RELEASED" && num(h, "released_seq") > 0, "a post-release dispute requires an order whose escrow has already been released")
 			} else {
 				require(h["released_seq"] == nil, "dispute needs original escrow")
 			}
@@ -764,7 +764,7 @@ func (d *driver) orderSessions(s string) {
 			// included), so the driver's local estimate can be short. Retry once
 			// after a full registration window.
 			_, window := startPolicy(d.env("iam"))
-			d.trace(fmt.Sprintf("商户 /start 被拒绝，等待一个完整的注册窗口 %s 后重试一次", window+startMargin))
+			d.trace(fmt.Sprintf("merchant /start was rejected, waiting one full registration window (%s) before retrying once", window+startMargin))
 			d.sleep(window + startMargin)
 			reply = d.bot(fmt.Sprintf("session/%s/%d", s, time.Now().UnixNano()), "/start")
 		}
@@ -787,7 +787,7 @@ func (d *driver) insufficient() {
 		d.evidence("merchant_available", available)
 		require(str(hold, "status") == "RELEASED", "negative sample must still be released")
 		if available >= n {
-			stop("缺样本：本单已放币；请在商户独立支用余额至低于 N 后续跑负例")
+			stop("缺样本：escrow for this order has been released. Resume the negative scenario after the merchant independently spends enough to bring the available balance below N")
 		}
 		_, reply := d.signedEPay("v2", "/api/pay/refund", t.refundParams())
 		require(num(reply, "code") == -1, "expected negative EPay refund receipt")
@@ -803,7 +803,7 @@ func (d *driver) insufficient() {
 		d.evidence("epay_reply", reply["msg"])
 		var refused object
 		d.waitFor("definitive refund reserve refusal", time.Minute, func() bool {
-			rows := d.rows("payment", "拒绝退款预留", `SELECT f.id,f.status,f.stage,a.action,
+			rows := d.rows("payment", "rejected refund reservation", `SELECT f.id,f.status,f.stage,a.action,
 				f.data ? 'reservation' AS reserved,f.data ? 'upstream_refund_id' AS sent
 				FROM payment_refunds f JOIN payment_audit_logs a ON a.target_type='refund' AND a.target_id=f.id::text
 				WHERE f.order_id=$1 AND f.out_refund_no=$2 AND f.mode='manual' AND a.action='refund.reserve_rejected_FailedPrecondition' AND a.result='failed'`, t.order, t.number)

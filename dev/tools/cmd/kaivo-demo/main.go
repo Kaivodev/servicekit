@@ -82,7 +82,7 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	defer f.Close()
 	if action == "serve" {
 		require(target == "", "serve takes no target")
-		require(mode == "native", "K8s 夹具使用 serve-k8s")
+		require(mode == "native", "use serve-k8s for Kubernetes fixtures")
 		d := driver{demoEnvironment: nativeEnvironment{root, repo, dir}, root: root, dir: dir}
 		d.requireGateways()
 		d.serve()
@@ -113,7 +113,7 @@ func executeContext(ctx context.Context, args []string) (err error) {
 		kube = newKubeEnvironment(ctx, dir, d.traceForward)
 		d.demoEnvironment = kube
 		defer kube.closeForwards()
-		d.history.Logs = "kubectl logs（各服务所在命名空间）"
+		d.history.Logs = "kubectl logs (in each service's namespace)"
 	}
 	startForwards := func() {
 		if kube != nil && len(kube.forwards) == 0 {
@@ -166,7 +166,7 @@ func executeContext(ctx context.Context, args []string) (err error) {
 				d.checkA144Environment(target, startForwards)
 			}
 			if localCapability(target) {
-				d.requireNative(target + "（重复回执或 ledger 本机控制）")
+				d.requireNative(target + " (duplicate receipts or native ledger controls)")
 			}
 			start()
 			if funding {

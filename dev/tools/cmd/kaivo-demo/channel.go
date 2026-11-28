@@ -231,7 +231,7 @@ func (d *driver) setupChannel(variant string) {
 		d.liveStep(key("EPay 通道凭据核对"), func() {
 			current := op.api("GET", "/channel-accounts/"+ch, "", nil)
 			c := obj(current["configuration"])
-			require(c["channel_code"] == code, "预期 EPay 通道")
+			require(c["channel_code"] == code, "expected an EPay channel")
 			ref, digest := d.required(key("trade-ref")), d.required(key("trade-digest"))
 			if c["credentials_ref"] == ref && c["credentials_sha256"] == digest {
 				return
@@ -284,7 +284,7 @@ func (d *driver) setupChannel(variant string) {
 		d.liveStep("form-md5 通道限额 1.00 元", func() {
 			current := op.api("GET", "/channel-accounts/"+ch, "", nil)
 			c := obj(current["configuration"])
-			require(c["channel_code"] == md5Channel && c["enabled"] == true, "预期已启用的 form-md5 通道")
+			require(c["channel_code"] == md5Channel && c["enabled"] == true, "expected the form-md5 channel to be enabled")
 			if str(c, "max_amount_fiat_minor") == spec.maxAmount {
 				return
 			}

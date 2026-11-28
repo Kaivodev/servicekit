@@ -81,11 +81,16 @@ func newKubeEnvironment(ctx context.Context, dir string, trace func(string)) *ku
 	}
 	return k
 }
-func (*kubeEnvironment) native() bool                { return false }
-func (d *driver) requireNative(capability string)    { require(d.native(), capability+"：仅本机栈") }
-func (*kubeEnvironment) stack(args ...string) []byte { stop("%s：仅本机栈", args[0]); return nil }
+func (*kubeEnvironment) native() bool { return false }
+func (d *driver) requireNative(capability string) {
+	require(d.native(), capability+": native stack only")
+}
+func (*kubeEnvironment) stack(args ...string) []byte {
+	stop("%s: native stack only", args[0])
+	return nil
+}
 func (*kubeEnvironment) cursorMoved(string, string) bool {
-	stop("ledger-reader 日志：仅本机栈")
+	stop("ledger-reader logs: native stack only")
 	return false
 }
 func (k *kubeEnvironment) local(offset int) string {
@@ -138,7 +143,7 @@ func (k *kubeEnvironment) domain(service string) string {
 	case "ledger", "reconciliation":
 		return service
 	}
-	stop("%s：仅本机栈", service)
+	stop("%s: native stack only", service)
 	return ""
 }
 func (k *kubeEnvironment) env(service string) map[string]string {
@@ -194,7 +199,7 @@ func (k *kubeEnvironment) input(name string) []byte {
 	case "handoff/platform-public.pem", "handoff/ledger-report-public.pem":
 		b = k.field(k.namespaces["business"], "configmap", "kaivo-signing-public", filepath.Base(name))
 	default:
-		stop("%s：仅本机栈", name)
+		stop("%s: native stack only", name)
 	}
 	k.materials[name] = b
 	return b

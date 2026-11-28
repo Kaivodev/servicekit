@@ -19,19 +19,19 @@ type a144Plugin struct {
 func (p a144Plugin) account(d *driver) object {
 	view := d.browser("operations").api("GET", p.accountPath+"/"+p.accountID, "", nil)
 	c := obj(view["configuration"])
-	require(c[p.accountField] == p.accountID && c["channel_account_id"] == d.required("uuid/"+channelKey(epayChannel, "channel")), "EPay 账户绑定不符")
+	require(c[p.accountField] == p.accountID && c["channel_account_id"] == d.required("uuid/"+channelKey(epayChannel, "channel")), "EPay account binding mismatch")
 	// Admin reads may withhold the opaque configuration bytes. Setup already
 	// checked them; verify again only when the owner returns them.
 	if encoded, _ := c["config_json"].(string); encoded != "" {
 		var config object
 		decode(raw(encoded), &config)
-		require(config["gateway"] == d.addresses().gateway && config["pid"] == "1001", "EPay 账户未指向演示模拟器")
-		require(config["unpaid_timeout_seconds"] == d.required(channelKey(epayChannel, "unpaid-timeout")), "EPay 未付款超时与开通记录不符")
+		require(config["gateway"] == d.addresses().gateway && config["pid"] == "1001", "EPay account does not point to the demo simulator")
+		require(config["unpaid_timeout_seconds"] == d.required(channelKey(epayChannel, "unpaid-timeout")), "EPay unpaid order timeout differs from the setup record")
 	}
 	if p.owner == "payment" {
-		require(c["enabled"] == true && c["channel_code"] == p.code, "EPay 交易通道尚未启用")
+		require(c["enabled"] == true && c["channel_code"] == p.code, "EPay trade channel is not enabled")
 	} else {
-		require(view["enabled"] == true, "EPay 核验账户尚未启用")
+		require(view["enabled"] == true, "EPay verification account is not enabled")
 	}
 	return view
 }
@@ -51,7 +51,7 @@ func (p a144Plugin) versions(d *driver) iter.Seq[object] {
 		for cursor := ""; ; {
 			page := d.browser("operations").api("GET", p.plugins+"?limit=100&cursor="+url.QueryEscape(cursor), "", nil)
 			items, ok := page["items"].([]any)
-			require(ok, "缺少插件列表 "+p.code)
+			require(ok, "missing plugin list for "+p.code)
 			for _, item := range items {
 				row := obj(item)
 				if row["code"] == p.code && !yield(row) {
@@ -62,7 +62,7 @@ func (p a144Plugin) versions(d *driver) iter.Seq[object] {
 			if cursor == "" {
 				return
 			}
-			require(!seen[cursor], "插件列表重复返回相同游标")
+			require(!seen[cursor], "plugin list returned the same cursor twice")
 			seen[cursor] = true
 		}
 	}
@@ -71,9 +71,9 @@ func (p a144Plugin) versions(d *driver) iter.Seq[object] {
 func (p a144Plugin) enabled(d *driver) object {
 	account := p.account(d)
 	plugin := p.find(d, "plugin_version_id", str(account, "plugin_version_id"))
-	require(plugin != nil && plugin[p.statusField] == "executed" && plugin["emergency_disabled"] == false, "未找到已批准且可用的绑定插件 "+p.code)
+	require(plugin != nil && plugin[p.statusField] == "executed" && plugin["emergency_disabled"] == false, "no approved and enabled bound plugin found for "+p.code)
 	digest := raw(str(plugin, "package_sha256"))
-	require(len(digest) == 32, "绑定插件摘要无效 "+p.code)
+	require(len(digest) == 32, "invalid digest for bound plugin "+p.code)
 	return object{"account_id": p.accountID, "control_version": account["control_version"],
 		"code": p.code, "version": str(plugin, p.versionField), "plugin_version_id": plugin["plugin_version_id"],
 		"package_sha256": hex.EncodeToString(digest), "publication_approval_request_id": str(plugin, "publication_approval_request_id")}
@@ -88,7 +88,7 @@ func (p a144Plugin) upgrade(d *driver, version, ref string) string {
 		d.login("operations")
 		plugin := p.find(d, p.versionField, version)
 		if plugin != nil {
-			require(hex.EncodeToString(raw(str(plugin, "package_sha256"))) == digest, "同版本已登记另一份包摘要 "+p.code+" "+version)
+			require(hex.EncodeToString(raw(str(plugin, "package_sha256"))) == digest, "a different package digest is already registered for "+p.code+" "+version)
 		}
 		if plugin != nil && plugin[p.statusField] == "executed" {
 			target = str(plugin, "plugin_version_id")
@@ -114,7 +114,7 @@ func (p a144Plugin) enable(d *driver, target, digest string) {
 		d.login("operations")
 		account := p.account(d)
 		plugin := p.find(d, "plugin_version_id", target)
-		require(plugin != nil && plugin[p.statusField] == "executed" && plugin["emergency_disabled"] == false, "待启用插件尚未发布或已停用 "+p.code)
+		require(plugin != nil && plugin[p.statusField] == "executed" && plugin["emergency_disabled"] == false, "plugin is unpublished or disabled: "+p.code)
 		require(hex.EncodeToString(raw(str(plugin, "package_sha256"))) == digest, "published package digest changed before binding")
 		if account["plugin_version_id"] != target {
 			version := num(account, "control_version")
@@ -125,7 +125,7 @@ func (p a144Plugin) enable(d *driver, target, digest string) {
 		}
 		current := p.enabled(d)
 		d.evidence("启用后绑定", current)
-		require(current["plugin_version_id"] == target && current["package_sha256"] == digest, "启用后插件与审批包不符 "+p.code)
+		require(current["plugin_version_id"] == target && current["package_sha256"] == digest, "active plugin does not match the approved package for "+p.code)
 	})
 }
 
@@ -172,7 +172,7 @@ func (d *driver) a144Plugins() map[string]string {
 			var manifest object
 			decode(file(filepath.Join(d.required("package/"+p.code), "manifest.json")), &manifest)
 			v := str(manifest, "version")
-			require(versionAtLeast(v, p.minimum), fmt.Sprintf("upstream-gateway HEAD 的 %s 为 %s，需要 %s 或更高版本", p.code, v, p.minimum))
+			require(versionAtLeast(v, p.minimum), fmt.Sprintf("upstream-gateway HEAD has %s version %s, requires %s or later", p.code, v, p.minimum))
 			versions[p.code] = v
 		}
 		d.evidence("待升级版本", versions)
@@ -187,7 +187,7 @@ func (d *driver) a144Plugins() map[string]string {
 		for _, p := range plugins {
 			current := p.enabled(d)
 			d.evidence(p.code, current)
-			require(versionAtLeast(str(current, "version"), p.minimum), p.code+" 绑定版本不足")
+			require(versionAtLeast(str(current, "version"), p.minimum), p.code+" bound version is too old")
 			pins[p.code] = str(current, "plugin_version_id")
 		}
 	})

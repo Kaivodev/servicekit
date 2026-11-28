@@ -220,7 +220,7 @@ func (b *browser) portalAPI(method, path, key string, body object, grant string,
 	}
 	postReleaseEntry := b.d.history.Scenario == "dispute-refund-after-release" && method == "POST" && path == "/disputes"
 	if postReleaseEntry && (code == 404 || code == 405 || code == 501) {
-		stop("已放币争议登记缺入口：POST %s 返回 HTTP %d", label, code)
+		stop("missing endpoint for registering a dispute after release: POST %s returned HTTP %d", label, code)
 	}
 	if b.d.liveEPay || b.d.scope == "invite" {
 		// A malformed envelope or backend diagnostic may echo a submitted value.
@@ -237,9 +237,9 @@ func (b *browser) portalAPI(method, path, key string, body object, grant string,
 		if postReleaseEntry {
 			switch env.Code {
 			case 404, 405, 501:
-				stop("已放币争议登记缺入口：POST %s 返回 HTTP %d，业务码 %d", label, code, env.Code)
+				stop("missing endpoint for registering a dispute after release: POST %s returned HTTP %d, business code %d", label, code, env.Code)
 			case 409:
-				stop("已放币争议登记被拒绝（缺入口或订单控制状态冲突）：POST %s 返回 HTTP %d，业务码 %d", label, code, env.Code)
+				stop("dispute registration after release was rejected (missing endpoint or order control state conflict): POST %s returned HTTP %d, business code %d", label, code, env.Code)
 			}
 		}
 		if env.Code == 401 || env.Code == 428 {

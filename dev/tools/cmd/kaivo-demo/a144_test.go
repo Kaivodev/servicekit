@@ -87,7 +87,7 @@ func TestNativeGatewayScenarioPrerequisites(t *testing.T) {
 			}
 		}
 		t.Setenv("AIPAY_DEMO_TARGET", "k8s")
-		refuses("仅本机栈")
+		refuses("native stack only")
 		t.Setenv("AIPAY_DEMO_TARGET", "native")
 		marker := filepath.Join(root, "stack.env")
 		check(atomic(marker, nil))
@@ -248,7 +248,7 @@ func TestA144SwitchUsesCurrentOwnerVersions(t *testing.T) {
 				t.Fatal("failed to propose a switch from the enabled account", why)
 			}
 			d.put("hash/"+p.code, strings.Repeat("99", 32))
-			if why := failureText(switchVersion); !strings.Contains(why, "另一份包摘要") || proposals.Load() != 1 {
+			if why := failureText(switchVersion); !strings.Contains(why, "different package digest") || proposals.Load() != 1 {
 				t.Fatal("version collision did not stop before rebinding", why)
 			}
 		})

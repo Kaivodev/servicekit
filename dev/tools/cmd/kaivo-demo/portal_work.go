@@ -119,7 +119,7 @@ func (d *driver) sellerOffline() {
 		offTime, onTime := d.required("offline/changed_at"), d.required("online/changed_at")
 		row := oneFact(d.facts("ledger", "release_journal", `SELECT r.order_id,r.paid_verified_at,t.seq,t.recorded_at,
             (r.paid_verified_at <= $2::timestamptz AND t.recorded_at BETWEEN $2 AND $3::timestamptz) AS spans_offline
-            FROM ledger_trade_reservations r JOIN ledger_transactions t ON t.seq=r.released_seq WHERE r.order_id=$1`, t.order, offTime, onTime), "在途分录")
+            FROM ledger_trade_reservations r JOIN ledger_transactions t ON t.seq=r.released_seq WHERE r.order_id=$1`, t.order, offTime, onTime), "posting for the in-flight order")
 		require(row["spans_offline"] == true, "order was not paid before and released after going offline")
 	})
 	resumed := d.trade("上线后新单", "v2")
@@ -147,7 +147,7 @@ func (d *driver) archivedWork() {
 		var sample object
 		var firstFailure []object
 		for {
-			sample = oneFact(d.facts("payment", "sample_work", `SELECT object_id,attempts,available_at,archived_at,completed_at FROM payment_work WHERE kind='order' AND object_id=$1`, t.order), "演示订单任务")
+			sample = oneFact(d.facts("payment", "sample_work", `SELECT object_id,attempts,available_at,archived_at,completed_at FROM payment_work WHERE kind='order' AND object_id=$1`, t.order), "work item for the demo order")
 			if len(firstFailure) == 0 {
 				firstFailure = d.facts("payment", "首次查单失败", `SELECT exchange_id,occurred_at,category,error_code
 					FROM payment_gateway_executions WHERE order_id=$1 AND operation='query_payment'
@@ -182,8 +182,8 @@ func (d *driver) archivedWork() {
 			seenTokens[token] = true
 			next = "&page_token=" + url.QueryEscape(token)
 		}
-		require(sample["archived_at"] == nil, "payment_work 已归档，但平台归档清单缺少同一任务")
-		stop("缺样本：本单尚未出现在归档清单。保持 payment worker 和模拟上游运行，到期后重跑 archived-work 将沿用同一单。")
+		require(sample["archived_at"] == nil, "payment_work shows the task as archived, but it is missing from the platform's archive list")
+		stop("缺样本：the order is not in the archive list yet. Keep the payment worker and upstream simulator running. Rerun archived-work when the task is due to resume the same order")
 	})
 	var original object
 	d.read("archive/original", &original)
@@ -198,11 +198,11 @@ func (d *driver) archivedWork() {
 		audit := oneFact(d.facts("payment", "requeue_audit", `SELECT id,actor_id,occurred_at,changes#>>'{metadata,reason}' AS reason,
           changes#>>'{before,last_error_code}' AS last_error_code,(changes#>>'{before,attempts}')::int AS attempts
           FROM payment_audit_logs WHERE action='payment.admin.RequeueArchivedWork' AND result='accepted' AND target_type='payment_work'
-          AND target_id=$1 AND actor_type='user' AND changes#>>'{metadata,kind}'='order' AND (changes#>>'{before,version}')::bigint=$2`, t.order, num(original, "version")), "恢复审计")
+          AND target_id=$1 AND actor_type='user' AND changes#>>'{metadata,kind}'='order' AND (changes#>>'{before,version}')::bigint=$2`, t.order, num(original, "version")), "requeue audit record")
 		require(audit["actor_id"] == d.required("user/sre") && audit["reason"] == requeueReason && audit["attempts"] == original["attempts"] && audit["last_error_code"] == original["last_error_code"], "requeue audit mismatch")
 		d.waitFor("payment worker reclaimed restored task", 90*time.Second, func() bool {
 			row := oneFact(d.facts("payment", "worker_after_requeue", `SELECT version,attempts,completed_at,archived_at,
-                completed_at >= $2::timestamptz AS completed_after FROM payment_work WHERE kind='order' AND object_id=$1`, t.order, str(audit, "occurred_at")), "恢复后任务")
+                completed_at >= $2::timestamptz AS completed_after FROM payment_work WHERE kind='order' AND object_id=$1`, t.order, str(audit, "occurred_at")), "requeued work item")
 			// A successful pending poll can reset attempts before we observe the claim.
 			queried := d.facts("payment", "恢复后的查单", `SELECT exchange_id,occurred_at FROM payment_gateway_executions
 				WHERE order_id=$1 AND operation='query_payment' AND category='succeeded' AND occurred_at >= $2 ORDER BY occurred_at LIMIT 1`,
@@ -216,7 +216,7 @@ func (d *driver) archivedWork() {
 		d.refreshMarket()
 		// Restoring an old order can itself register the A140 system intent.
 		order := oneFact(d.facts("payment", "恢复后的订单",
-			"SELECT close_requested,close_reason FROM payment_orders WHERE id=$1", t.order), "恢复后的订单")
+			"SELECT close_requested,close_reason FROM payment_orders WHERE id=$1", t.order), "order after requeue")
 		if order["close_requested"] == true {
 			t.terminal("CANCELLED")
 			t.setScenario(object{})

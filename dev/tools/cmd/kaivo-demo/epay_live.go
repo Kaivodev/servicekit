@@ -307,7 +307,7 @@ func (d *driver) runLiveEPay() {
 				data#>>'{payment_instruction,qrcode}') AS link FROM payment_orders
 				WHERE id=$1 AND channel_account_id=$2 AND out_trade_no=$3`,
 				t.order, d.required("uuid/"+channelKey(liveVariant, "channel")), t.number)
-			require(ctx.Err() != context.DeadlineExceeded, "未付款")
+			require(ctx.Err() != context.DeadlineExceeded, "unpaid")
 			check(err)
 			require(len(rows) == 1, "original epay-live order not found")
 			if value, _ := rows[0]["link"].(string); value != "" {
@@ -379,7 +379,7 @@ func (d *driver) disableLiveEPay() {
 	})
 }
 
-const livePaymentPrompt = "请在浏览器打开并付款 1.11 元"
+const livePaymentPrompt = "Open this link in your browser and pay CNY 1.11"
 
 func waitLivePayment(ctx context.Context, limit time.Duration, lookup func(context.Context) (any, error), prompt func(context.Context)) any {
 	if limit > 0 {
@@ -391,7 +391,7 @@ func waitLivePayment(ctx context.Context, limit time.Duration, lookup func(conte
 	defer tick.Stop()
 	for {
 		paid, err := lookup(ctx)
-		require(ctx.Err() != context.DeadlineExceeded, "未付款")
+		require(ctx.Err() != context.DeadlineExceeded, "unpaid")
 		check(err)
 		if paid != nil {
 			return paid
@@ -400,11 +400,11 @@ func waitLivePayment(ctx context.Context, limit time.Duration, lookup func(conte
 			prompt(ctx)
 			prompt = nil
 		}
-		require(limit > 0, "未付款")
+		require(limit > 0, "unpaid")
 		select {
 		case <-ctx.Done():
-			require(ctx.Err() != context.DeadlineExceeded, "未付款")
-			stop("演示已中断")
+			require(ctx.Err() != context.DeadlineExceeded, "unpaid")
+			stop("demo interrupted")
 		case <-tick.C:
 		}
 	}

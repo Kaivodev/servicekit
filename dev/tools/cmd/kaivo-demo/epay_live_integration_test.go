@@ -129,18 +129,18 @@ func testLiveOrderRouteAndResume(t *testing.T, mode string) {
 	_, err = db.Exec(ctx, "UPDATE payment_orders SET channel_account_id='live-account'")
 	check(err)
 	wantPrompt := livePaymentPrompt + " " + link + "\n"
-	if msg, out := capture(d.runLiveEPay); msg != "未付款" || out != wantPrompt {
+	if msg, out := capture(d.runLiveEPay); msg != "unpaid" || out != wantPrompt {
 		t.Fatal("expected unpaid timeout")
 	}
 	restarted := newDriver(root, "", livePhase)
 	restarted.liveEPay = true
 	restarted.origins = d.origins
 	restarted.browser("merchant").addr = strings.TrimPrefix(srv.URL, "http://")
-	if msg, out := capture(restarted.runLiveEPay); msg != "未付款" || out != wantPrompt || creates.Load() != 2 || restarted.key(livePhase+"/order-number") != number {
+	if msg, out := capture(restarted.runLiveEPay); msg != "unpaid" || out != wantPrompt || creates.Load() != 2 || restarted.key(livePhase+"/order-number") != number {
 		t.Fatal("restart must resume the unpaid order without creating another")
 	}
 	report := string(file(filepath.Join(d.dir, "reports/epay-live.md")))
-	if !strings.Contains(report, evidenceLink) || !strings.Contains(report, livePaymentPrompt) || !strings.Contains(report, "未付款") {
+	if !strings.Contains(report, evidenceLink) || !strings.Contains(report, livePaymentPrompt) || !strings.Contains(report, "unpaid") {
 		t.Fatal("unpaid report missing the existing payment instruction or status")
 	}
 	for _, name := range []string{"state.json", "reports/epay-live.md", "reports/epay-live.json"} {

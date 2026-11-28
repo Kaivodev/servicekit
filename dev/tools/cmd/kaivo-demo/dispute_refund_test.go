@@ -156,7 +156,7 @@ func TestReleasedDisputeMissingEntry(t *testing.T) {
 				d.step("平台登记", func() { b.write("dispute", "/disputes", func() object { return object{"reason": "fixture"} }) })
 			})
 			got := d.history.Steps[0].Error
-			if strings.Contains(got, "缺入口") != tc.missing || !strings.Contains(got, fmt.Sprintf("HTTP %d", tc.httpCode)) {
+			if strings.Contains(got, "missing endpoint") != tc.missing || !strings.Contains(got, fmt.Sprintf("HTTP %d", tc.httpCode)) {
 				t.Fatal(got)
 			}
 		})

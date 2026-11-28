@@ -309,7 +309,7 @@ func TestLiveRouteAndPaidWait(t *testing.T) {
 			trade.d.evidence("paid_verified_at", paid)
 		})
 	}
-	if msg := failureText(func() { wait(nil) }); msg != "未付款" || prompts != 1 {
+	if msg := failureText(func() { wait(nil) }); msg != "unpaid" || prompts != 1 {
 		t.Fatal("unpaid order should prompt once and time out")
 	}
 	trade.d = newDriver(d.root, "", livePhase)
@@ -319,7 +319,7 @@ func TestLiveRouteAndPaidWait(t *testing.T) {
 	}
 	if msg := failureText(func() {
 		waitLivePayment(t.Context(), time.Millisecond, func(ctx context.Context) (any, error) { <-ctx.Done(); return nil, ctx.Err() }, prompt)
-	}); msg != "未付款" {
+	}); msg != "unpaid" {
 		t.Fatal("ledger lookup must respect payment deadline")
 	}
 }

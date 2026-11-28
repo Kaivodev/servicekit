@@ -5,39 +5,39 @@ func round11Plan(name string) (checks, notes []string) {
 	switch name {
 	case "seller-offline":
 		return []string{
-			"核对本单通道与两端版本。用卖方 TOTP 对下线命令再认证，先付款，再切换接单状态。",
-			"核对下线及上线各自的卖方版本 +1、平台 control_version 不变和两端变更时间。下线时记录 V2 签名拒绝和该商户单号零订单。",
-			"核对原单 paid_verified_at、下线时间、放币分录、独立授权及余额。另用新的商户单号验证上线后收银。",
+			"Check the order's channel and the versions on both the seller and platform sides. Reauthenticate the offline command with the seller's TOTP, then pay before taking the channel offline.",
+			"Check that going offline and coming back online each increment the seller version by one and leave the platform control_version unchanged. Verify the timestamps on both sides. While offline, record the signed V2 rejection and confirm there are no orders for that merchant order number.",
+			"Check the original order's paid_verified_at against the offline timestamp. Verify the release posting, independent authorization and balances. Use a new merchant order number to check that checkout works after the channel comes back online.",
 		}, []string{
-			"payment/internal/orders/service.go:187-203 报价失败或库存不足也会落入 NO_CHANNEL。对照下线前后两个成功订单、门户状态和行情有效期。",
-			"backend/internal/module/payment/epay.go:239 同时将 NO_CHANNEL 和 ADAPTER_UNAVAILABLE 映射为支付通道不可用。单独一份拒绝响应不足以定位原因。",
+			"payment/internal/orders/service.go:187-203 also returns NO_CHANNEL when a quote fails or inventory is insufficient. Compare the successful orders on either side of the offline period, the portal status and the quote validity period.",
+			"backend/internal/module/payment/epay.go:239 reports the payment channel as unavailable for both NO_CHANNEL and ADAPTER_UNAVAILABLE. The rejection alone cannot identify the cause.",
 		}
 	case "bot-notices":
 		return []string{
-			"核对 IAM 商户私聊与群绑定，使用新单真实付款、等待独立放币。",
-			"按 order_id 找 payment.account_notices 的两种事件。按 event_id、sequence 对应 backend 投递记录，检查两个 chat 均为 sent。",
-			"按平台单号核对两种消息各在每个 chat 出现一次，逐字核对商户单号、法币金额和商户所得 N。查询开通审核产生的投递记录。",
+			"Check the merchant's private chat and group binding in IAM. Pay for a new order and wait for independent release.",
+			"Find both payment.account_notices events by order_id. Match each event_id and sequence to the backend delivery records and check that both chats show sent.",
+			"Using the platform order number, verify that each message appears exactly once in each chat. Check the exact merchant order number, fiat amount and merchant proceeds N. Look up the delivery records from the activation review.",
 		}, []string{
-			"payment/internal/streams/trades.go:121-151 对冻结 ID、订单快照和放币事实不符的事件做隔离，届时可能只有已收款推送。",
-			"backend/internal/module/telegram/internal/notices/consumer.go:220-259 通过租约发送并重新查询接收人。发送与登记间中断可能重发，群绑定变化会改变投递结果。",
+			"payment/internal/streams/trades.go:121-151 quarantines events when the hold ID, order snapshot or release details do not match. In that case, only the payment receipt notification may arrive.",
+			"backend/internal/module/telegram/internal/notices/consumer.go:220-259 sends under a lease and looks up the recipients again. An interruption between sending and recording the delivery can cause a duplicate. A change to the group binding can change who receives the message.",
 		}
 	case "statement":
 		return []string{
-			"有文件时选最近已成功日结的业务日；需要样本时完成一笔真实放币，等 UTC+8 日界及日结发布。",
-			"私聊核对日期列表和实际 sendDocument 的文件名、说明、大小及 ZIP 摘要。按账户、日期和日结检查点校验清单，使用独立发布的报表公钥验签并校验三个文件的 SHA-256。",
-			"JSON 和 CSV 的逐条分录与当日账本比较。在已绑定群发送两条命令，查私聊引导并确认没有发文件。",
+			"If statements are available, select the most recent business day with a successful daily close. If a sample is needed, complete a real release and wait for the UTC+8 day to end and the statement to be published.",
+			"In the private chat, check the date list and the filename, caption, size and ZIP digest from sendDocument. Match the manifest to the account, date and daily close checkpoint. Verify its signature with the independently published statement public key and check the SHA-256 digests for all three files.",
+			"Compare each JSON and CSV posting with the ledger for that day. Send both commands in the bound group and verify that the bot directs the user to private chat without sending a file.",
 		}, []string{
-			"ledger/internal/checkpoint/scheduler.go:107 当天尚未结束时不切日结检查点；ledger/internal/app/kernel.go:212 已成功日结的历史日期不会因升级重新发布。",
-			"backend/internal/module/telegram/internal/service/statement.go:48-56 检查 RPC 大小、清单摘要、检查点和 bot 健康状态，任一失败都可能收不到附件。",
+			"ledger/internal/checkpoint/scheduler.go:107 creates the daily close checkpoint only after the day ends. An upgrade does not republish previously closed dates (ledger/internal/app/kernel.go:212).",
+			"backend/internal/module/telegram/internal/service/statement.go:48-56 checks the RPC size, manifest digest, checkpoint and bot health. A failed check can prevent attachment delivery.",
 		}
 	case "archived-work":
 		return []string{
-			"邀请平台 SRE，使用专用演示订单让上游持续返回未知查单结果，等 payment_work 消耗真实重试预算。",
-			"平台分页精确匹配 kind 和 object_id。超过等待上限仍无本单时，以缺样本结束并保留现场与下一次可领取时间。",
-			"恢复上游后以 WebAuthn 对恢复命令再认证。核对版本 +1、尝试归零、审计中的操作者、原因、原次数和错误码；用恢复后 worker 尝试或完成记录证明重新领取。",
+			"Invite a platform SRE. Use a dedicated demo order and have the upstream keep returning an unknown order status until payment_work exhausts its retry budget.",
+			"Page through the platform archive and match both kind and object_id exactly. If the order is still missing at the timeout, report the missing sample and keep the current state and next eligible claim time.",
+			"After restoring the upstream, reauthenticate the requeue command with WebAuthn. Verify that the version increases by one and the attempt count resets to zero. Check the actor, reason, previous attempt count and error code in the audit record. Confirm that the worker reclaimed the task from a subsequent attempt or completion record.",
 		}, []string{
-			"iam/internal/app/migration/sql/000012_account_notifications_permissions.up.sql:8 仅平台运维和管理员具有归档权限，已有 operations 不能代办。",
-			"payment/internal/workqueue/work.go:175-185 在持久预算耗尽后归档。payment/internal/workqueue/postgres.go:67 领取时才增加 attempts，派发租约不能证明 worker 已经执行。",
+			"iam/internal/app/migration/sql/000012_account_notifications_permissions.up.sql:8 grants archive access only to platform SREs and administrators. The existing operations user lacks this permission.",
+			"payment/internal/workqueue/work.go:175-185 archives a task after its persisted retry budget is exhausted. payment/internal/workqueue/postgres.go:67 increments attempts only when the worker claims the task. A dispatch lease alone does not prove the worker ran.",
 		}
 	}
 	return nil, nil

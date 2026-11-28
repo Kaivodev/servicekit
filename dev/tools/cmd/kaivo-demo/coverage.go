@@ -10,7 +10,7 @@ import (
 )
 
 const coveragePath = "/coverage/attestations"
-const coverageModeHint = "文件覆盖模式：请运行 stack.py coverage attestation 并重启 reconciliation"
+const coverageModeHint = "file-based coverage is active: run stack.py coverage attestation and restart reconciliation"
 
 func (d *driver) coverageStatus() object {
 	d.login("approver1")

@@ -34,7 +34,7 @@ func (d *driver) statement() {
 	account := d.required("merchant-account")
 	d.ensureGroup()
 	eligibleDays := func() []object {
-		return d.rows("ledger", "商户入账日", `SELECT DISTINCT to_char(t.recorded_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD') AS date`+postingTables+merchantLines+`
+		return d.rows("ledger", "merchant posting dates", `SELECT DISTINCT to_char(t.recorded_at AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD') AS date`+postingTables+merchantLines+`
             AND NOT EXISTS (SELECT FROM ledger_daily_closes c WHERE c.status='succeeded'
                 AND c.business_date=(t.recorded_at AT TIME ZONE 'Asia/Shanghai')::date) ORDER BY date`, account)
 	}
@@ -68,7 +68,7 @@ func (d *driver) statement() {
 		if len(days) == 0 && selectFile() {
 			return
 		} // close may have committed between reads
-		require(len(days) > 0, "没有可发布的商户分录，历史业务日可能已在升级前结清")
+		require(len(days) > 0, "no merchant postings are eligible for publication. Earlier business days may have closed before the upgrade")
 		date := str(days[0], "date")
 		day, err := time.ParseInLocation(time.DateOnly, date, time.FixedZone("UTC+8", 8*3600))
 		check(err)
@@ -79,7 +79,7 @@ func (d *driver) statement() {
 		if delay := time.Until(cutoff); delay > 0 {
 			d.sleep(delay)
 		}
-		d.waitFor("已结束业务日的商户日结（检查日结任务与迁移 000016）", 2*time.Minute, func() bool {
+		d.waitFor("the merchant statement for the completed business day (check the daily close job and migration 000016)", 2*time.Minute, func() bool {
 			if selectFile() {
 				return true
 			}

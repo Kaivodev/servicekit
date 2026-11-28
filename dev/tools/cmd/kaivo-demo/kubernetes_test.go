@@ -226,7 +226,7 @@ func TestKubeRejectsNativeScenarios(t *testing.T) {
 		dir := t.TempDir()
 		out := filepath.Join(dir, "report.md")
 		e := executeContext(context.Background(), []string{dir, ".", "run", s, "-o", out})
-		if e == nil || !strings.Contains(e.Error(), "仅本机栈") || !bytes.Contains(file(out), []byte("仅本机栈")) {
+		if e == nil || !strings.Contains(e.Error(), "native stack only") || !bytes.Contains(file(out), []byte("native stack only")) {
 			t.Fatal(s, e)
 		}
 	}

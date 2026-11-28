@@ -113,7 +113,7 @@ func TestStartDeliveryQueue(t *testing.T) {
 		if want := []time.Duration{0, 0, 0, 35 * time.Second, 70 * time.Second}; !slices.Equal(posts, want) {
 			t.Fatalf("webhook POST times %v, want %v", posts, want)
 		}
-		if !strings.Contains(strings.Join(d.active.Requests, "\n"), "预计等待 35s") {
+		if !strings.Contains(strings.Join(d.active.Requests, "\n"), "estimated wait 35s") {
 			t.Fatalf("missing wait in trace %v", d.active.Requests)
 		}
 	})

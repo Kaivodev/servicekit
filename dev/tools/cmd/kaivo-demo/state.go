@@ -186,17 +186,17 @@ func (d *driver) report() {
 	b := reportJSON(d.history)
 	check(atomic(out+".json", b))
 	var md strings.Builder
-	logLabel := "日志目录"
+	logLabel := "Log directory"
 	if !d.native() {
-		logLabel = "服务日志"
+		logLabel = "Service logs"
 	}
 	fmt.Fprintf(&md, "# %s\n\n%s\n\n%s %s\n", d.history.Scenario, d.history.Started, logLabel, d.history.Logs)
 	if len(d.history.Checks) > 0 {
-		fmt.Fprint(&md, "\n## 验收步骤与证据\n\n")
+		fmt.Fprint(&md, "\n## Acceptance steps and evidence\n\n")
 		for _, item := range d.history.Checks {
 			fmt.Fprintln(&md, "-", item)
 		}
-		fmt.Fprint(&md, "\n## 服务端源码疑点（待实测）\n\n")
+		fmt.Fprint(&md, "\n## Server source findings to verify\n\n")
 		for _, item := range d.history.SourceNotes {
 			fmt.Fprintln(&md, "-", item)
 		}
@@ -289,7 +289,7 @@ func (d *driver) refreshMarket() {
 	if d.native() {
 		d.trace("stack.py refresh-market")
 	} else {
-		d.trace("kaivo-stagingseed market · server-side apply 并等待 ConfigMap 投射")
+		d.trace("kaivo-stagingseed market · apply server-side and wait for the ConfigMap projection")
 	}
 	d.demoEnvironment.refreshMarket()
 	if k, ok := d.demoEnvironment.(*kubeEnvironment); ok {
@@ -322,7 +322,7 @@ func (d *driver) sleep(delay time.Duration) {
 	select {
 	case <-time.After(delay):
 	case <-d.ctx.Done():
-		stop("演示已中断")
+		stop("demo interrupted")
 	}
 }
 

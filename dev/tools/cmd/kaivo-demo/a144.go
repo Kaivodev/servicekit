@@ -26,7 +26,7 @@ func (d *driver) checkA144Environment(scenario string, startForwards func()) {
 		switch {
 		case d.native():
 			_, err := os.Stat(filepath.Join(d.root, "stack.env"))
-			require(os.IsNotExist(err), scenario+" 仅支持本机进程栈，请检查状态目录是否属于 Compose")
+			require(os.IsNotExist(err), scenario+" requires the native process stack. Check whether the state directory belongs to Compose")
 		case scenario == disputePaidRace:
 			stop("%s requires the native ledger-matches pause control", scenario)
 		case scenario != disputePaidRelease && scenario != disputePaidRefund:
@@ -99,7 +99,7 @@ func (d *driver) a144Trade(name string) (tradeRun, map[string]string) {
 			} else {
 				var armed object
 				decode(d.sim("PUT", "/__test/accounts/"+simulatorAccount(channel)+"/next-create", object{"create_fault": "lost"}), &armed)
-				require(armed["create_fault"] == "lost", "模拟器未确认一次性下单故障")
+				require(armed["create_fault"] == "lost", "simulator did not confirm the one-time order creation fault")
 				d.evidence("一次性下单故障", armed["create_fault"])
 			}
 			status, reply := d.signedEPay("v1", "/mapi.php", params)
@@ -110,21 +110,21 @@ func (d *driver) a144Trade(name string) (tradeRun, map[string]string) {
 				if d.scope == a144NotFound && status < 500 {
 					d.sim("DELETE", "/__test/accounts/"+simulatorAccount(channel)+"/next-create", nil)
 				}
-				stop("商户下单返回非预期结果，HTTP %d，EPay code %v", status, reply["code"])
+				stop("unexpected response to merchant order creation: HTTP %d, EPay code %v", status, reply["code"])
 			}
 			rows = t.a144Orders()
 		}
-		row := oneFact(rows, "商户原单")
+		row := oneFact(rows, "original merchant order")
 		t.order, _, _ = t.checkOrderRoute(row)
 		require(row["channel_account_id"] == d.required("uuid/"+channelKey(channel, "channel")) &&
-			row["plugin_version_id"] == pins[channel], "原单未绑定已核对的 EPay 账户和交易插件")
+			row["plugin_version_id"] == pins[channel], "original order does not use the verified EPay account and trade plugin")
 		d.evidence("订单绑定插件", row["plugin_version_id"])
 		d.evidence("平台单号", row["trade_no"])
 		d.put("trade-no/"+k, str(row, "trade_no"))
 		hold := d.ledgerTrade(t.order)
-		require(hold["status"] == "RESERVED", "原单担保未冻结")
+		require(hold["status"] == "RESERVED", "escrow was not reserved for the original order")
 		var base object
-		require(d.read("balances/"+k, &base) && units(d.sellerBalance(), "available_usdt_micro") == num(base, "seller")-num(hold, "escrow_usdt"), "卖方可用余额与原单冻结不符")
+		require(d.read("balances/"+k, &base) && units(d.sellerBalance(), "available_usdt_micro") == num(base, "seller")-num(hold, "escrow_usdt"), "seller's available balance does not match the original escrow hold")
 		d.evidence("原单冻结", hold)
 	})
 	t.order = str(created.Evidence, "订单 ID")
@@ -160,7 +160,7 @@ func (d *driver) runA144NotSent() {
 	t, _ := d.a144Trade("建单未发送")
 	t.step("核对未发送与重新派单", func() {
 		var audits []object
-		d.waitFor("原单重派成功审计", 2*time.Minute, func() bool {
+		d.waitFor("an audit record confirming successful redispatch of the original order", 2*time.Minute, func() bool {
 			audits = d.facts("payment", "派单许可与结果", `SELECT id,action,occurred_at FROM payment_audit_logs
 				WHERE target_type='order' AND target_id=$1 AND action IN ('order.dispatch_control','order.dispatch_not_sent','order.retry_claimed','order.dispatched')
 				ORDER BY occurred_at,id`, t.order)
@@ -168,7 +168,7 @@ func (d *driver) runA144NotSent() {
 		})
 		creates := d.facts("payment", "网关建单记录", `SELECT exchange_id,execution_key,category,error_code,requests,responses,occurred_at
 			FROM payment_gateway_executions WHERE order_id=$1 AND operation='create_payment' ORDER BY occurred_at,exchange_id`, t.order)
-		require(validA144Retries(audits, creates), "未发送、重试许可与成功建单记录不匹配")
+		require(validA144Retries(audits, creates), "the unsent request, retry permission and successful order creation records do not match")
 	})
 	k := d.scope + "/" + t.name + "/instruction"
 	t.step("读取重试后的付款指令", func() {
@@ -192,7 +192,7 @@ func (d *driver) runA144NotSent() {
 func (d *driver) runA144NotFound() {
 	t, pins := d.a144Trade("建单丢失")
 	t.step("核对创建未知与缺单等待", func() {
-		d.waitFor("创建未知与原单等待审计", 2*time.Minute, func() bool {
+		d.waitFor("audit records for the unknown creation outcome and the original order entering the wait state", 2*time.Minute, func() bool {
 			rows := d.facts("payment", "创建与缺单查询", `SELECT u.id AS unknown_id,u.action AS create_action,u.occurred_at AS unknown_at,
 				c.exchange_id AS create_exchange,c.category AS create_category,c.requests AS create_requests,c.responses AS create_responses,
 				w.id AS waiting_id,w.action,w.changes#>>'{metadata,outcome}' AS outcome,w.changes#>>'{metadata,not_before}' AS not_before,
@@ -207,19 +207,19 @@ func (d *driver) runA144NotFound() {
 		})
 		hold := d.ledgerTrade(t.order)
 		d.evidence("等待期间担保", hold)
-		require(hold["status"] == "RESERVED" && hold["paid_verified_at"] == nil, "缺单等待期间担保状态不符")
+		require(hold["status"] == "RESERVED" && hold["paid_verified_at"] == nil, "unexpected escrow state while waiting for the missing order")
 	})
 	t.backdateA144Create()
 	intent := t.step("核对系统关单意图", func() {
 		// Allow a complete normal polling interval if the worker was already leased.
-		d.waitFor("系统缺单关单意图", 11*time.Minute, func() bool {
+		d.waitFor("the system's intent to close the missing order", 11*time.Minute, func() bool {
 			rows := d.facts("payment", "系统关单审计", `SELECT id,action,occurred_at,changes->'metadata' AS metadata
 				FROM payment_audit_logs WHERE target_type='order' AND target_id=$1 AND action='order.system_close_requested'
 				AND changes#>>'{metadata,reason}'=$2`, t.order, a144Reason)
 			if len(rows) == 0 {
 				return false
 			}
-			audit := oneFact(rows, "系统关单意图")
+			audit := oneFact(rows, "system intent to close the order")
 			d.evidence("意图时间", audit["occurred_at"])
 			d.evidence("原冻结", obj(audit["metadata"])["escrow_reservation_id"])
 			return true
@@ -227,21 +227,21 @@ func (d *driver) runA144NotFound() {
 	})
 	request := t.step("核对缺单取消核验请求", func() {
 		var rows []object
-		d.waitFor("取消核验请求", 2*time.Minute, func() bool {
+		d.waitFor("the cancellation verification request", 2*time.Minute, func() bool {
 			rows = d.rows("payment", "payment_outbox", `SELECT event_id,sequence,cancellation_version,encode(payload,'hex') AS payload
 				FROM payment_outbox WHERE order_id=$1 AND event_type='OrderCancellationVerificationRequested' AND schema_version=1 AND sequence IS NOT NULL`, t.order)
 			return len(rows) > 0
 		})
-		row := oneFact(rows, "原单取消核验请求")
+		row := oneFact(rows, "cancellation verification request for the original order")
 		event := a144Cancellation(str(row, "payload"), t.order)
-		require(event.EscrowReservationId == str(intent.Evidence, "原冻结") && event.ControlVersion == uint64(num(row, "cancellation_version")), "取消请求与原冻结或版本不符")
+		require(event.EscrowReservationId == str(intent.Evidence, "原冻结") && event.ControlVersion == uint64(num(row, "cancellation_version")), "cancellation request does not match the original escrow reservation or control version")
 		confirmed := d.facts("payment", "意图提交后的缺单复查", `SELECT a.id,a.occurred_at,a.changes#>>'{metadata,outcome}' AS outcome,
 			q.exchange_id,q.category,q.upstream_code,q.occurred_at AS query_at FROM payment_audit_logs a
 			JOIN payment_gateway_executions q ON q.order_id=$1::uuid AND encode(q.evidence_sha256,'hex')=a.changes#>>'{metadata,query_evidence_sha256}'
 			WHERE a.target_type='order' AND a.target_id=($1::uuid)::text AND a.action='order.query_not_found' AND a.changes#>>'{metadata,outcome}'='requested'
 			AND q.operation='query_payment' AND q.category='rejected' AND q.upstream_code='not_found' AND q.responses>0 AND q.occurred_at>=$2::text::timestamptz`,
 			t.order, str(intent.Evidence, "意图时间"))
-		require(len(confirmed) > 0, "缺少意图提交后的 payment 缺单复查")
+		require(len(confirmed) > 0, "payment did not recheck the missing order after recording the intent to close it")
 		d.evidence("核验请求", object{"event_id": row["event_id"], "sequence": row["sequence"], "basis": event.Basis.String(), "escrow_reservation_id": event.EscrowReservationId})
 		d.evidence("控制版本", event.ControlVersion)
 	})
@@ -249,10 +249,10 @@ func (d *driver) runA144NotFound() {
 	t.step("核对订单取消与资金归还", func() {
 		hold := t.terminal("CANCELLED")
 		order := t.awaitOrderStatus("cancelled")
-		require(order["escrow_status"] == "cancelled" && units(hold, "held_usdt_micro") == 0, "原单担保尚未归还")
+		require(order["escrow_status"] == "cancelled" && units(hold, "held_usdt_micro") == 0, "escrow funds for the original order have not been returned")
 		posting := oneFact(d.facts("ledger", "取消授权入账", `SELECT source_event_id,posting_seq FROM ledger_trade_authorizations
-			WHERE order_id=$1 AND event_type='TradeCancellationAuthorized'`, t.order), "原单取消分录")
-		require(posting["source_event_id"] == authorization && posting["posting_seq"] == hold["latest_seq"], "原单取消分录与核验授权不符")
+			WHERE order_id=$1 AND event_type='TradeCancellationAuthorized'`, t.order), "cancellation posting for the original order")
+		require(posting["source_event_id"] == authorization && posting["posting_seq"] == hold["latest_seq"], "cancellation posting for the original order does not match the verified authorization")
 		t.finish(false)
 	})
 }
@@ -282,7 +282,7 @@ func (t tradeRun) backdateCreate(seconds int64, source string) {
 		rows = read()
 	}
 	row := oneFact(rows, source)
-	require(num(obj(row["metadata"]), "seconds") == seconds && row["actor_id"] == "payment/dev", "属主回拨秒数或身份与预期不符")
+	require(num(obj(row["metadata"]), "seconds") == seconds && row["actor_id"] == "payment/dev", "unexpected backdating interval or actor in the owner's audit record")
 }
 
 func a144Cancellation(payload, order string) *pay.OrderCancellationVerificationRequested {
@@ -290,7 +290,7 @@ func a144Cancellation(payload, order string) *pay.OrderCancellationVerificationR
 	b, err := hex.DecodeString(payload)
 	check(err)
 	require(proto.Unmarshal(b, &event) == nil && event.OrderId == order && event.EscrowReservationId != "" && event.ControlVersion > 0 &&
-		event.Basis == pay.OrderCancellationBasis_ORDER_CANCELLATION_BASIS_CREATE_NOT_FOUND_INFERRED, "取消核验请求的原单、担保或 basis 不符")
+		event.Basis == pay.OrderCancellationBasis_ORDER_CANCELLATION_BASIS_CREATE_NOT_FOUND_INFERRED, "cancellation verification request has the wrong order, escrow reservation or basis")
 	return &event
 }
 
@@ -302,7 +302,7 @@ func (t tradeRun) cancellationEvidence(verifyPlugin string, version int64, reaso
 	d := t.d
 	step := t.step(label, func() {
 		var authorizations []object
-		d.waitFor("带缺单原因的取消授权", 2*time.Minute, func() bool {
+		d.waitFor("cancellation authorization with the missing-order reason", 2*time.Minute, func() bool {
 			authorizations = d.facts("reconciliation", "取消授权与审计", `SELECT r.authorization_id,r.event_type,r.control_version,r.issued_at,a.action,a.reason_code,
 				convert_from(r.evidence_material,'UTF8')::jsonb#>>'{Review,Evidence,Cancellation,First,ID}' AS first_id,
 				convert_from(r.evidence_material,'UTF8')::jsonb#>>'{Review,Evidence,Cancellation,Second,ID}' AS second_id
@@ -311,7 +311,7 @@ func (t tradeRun) cancellationEvidence(verifyPlugin string, version int64, reaso
 				AND a.action='reconciliation.authorize' AND a.result='succeeded'`, t.order, version)
 			return len(authorizations) > 0
 		})
-		auth := oneFact(authorizations, "原单取消授权")
+		auth := oneFact(authorizations, "cancellation authorization for the original order")
 		require(auth["reason_code"] == reason, "authorization audit reason differs from the cancellation basis")
 		// Use the two observations cited by the issued authorization. Unrelated
 		// polls on the same order cannot fill either side of the five-second window.
@@ -324,7 +324,7 @@ func (t tradeRun) cancellationEvidence(verifyPlugin string, version int64, reaso
 			AND (convert_from(e.record_json,'UTF8')::jsonb->>'ControlVersion')::bigint=$4 AND a.action='reconciliation.verification.query' AND a.reason_code=$5
 			AND e.id IN ($6,$7) ORDER BY e.verified_at,e.id`, t.order, verifyPlugin, d.required("uuid/"+channelKey(epayChannel, "verify-account")),
 			version, reason, str(auth, "first_id"), str(auth, "second_id"), outcome)
-		require(len(rows) == 2 && rows[0]["id"] == auth["first_id"] && rows[1]["id"] == auth["second_id"], "取消授权未引用两次独立的缺单核验")
+		require(len(rows) == 2 && rows[0]["id"] == auth["first_id"] && rows[1]["id"] == auth["second_id"], "cancellation authorization does not cite two independent checks for the missing order")
 		first, err := time.Parse(time.RFC3339Nano, str(rows[0], "verified_at"))
 		check(err)
 		second, err := time.Parse(time.RFC3339Nano, str(rows[1], "verified_at"))
@@ -333,7 +333,7 @@ func (t tradeRun) cancellationEvidence(verifyPlugin string, version int64, reaso
 		check(err)
 		require(!issued.Before(second), "cancellation authorization predates its second observation")
 		d.evidence("观测间隔", second.Sub(first).String())
-		require(second.Sub(first) >= 5*time.Second, "取消授权的两次观测间隔不足 5 秒")
+		require(second.Sub(first) >= 5*time.Second, "cancellation authorization observations are less than 5 seconds apart")
 		d.evidence("授权 ID", auth["authorization_id"])
 	})
 	return str(step.Evidence, "授权 ID")

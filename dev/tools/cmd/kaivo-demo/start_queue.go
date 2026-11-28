@@ -53,7 +53,7 @@ func (d *driver) queueStart(user int64) {
 			d.put(key, append(recent, now))
 			return
 		}
-		line := fmt.Sprintf("/start 已达到 IAM 每用户 %s 内 %d 次的注册上限，预计等待 %s", window, limit, max(time.Second, wait.Round(time.Second)))
+		line := fmt.Sprintf("/start reached the IAM registration limit for this user (window %s, limit %d attempts), estimated wait %s", window, limit, max(time.Second, wait.Round(time.Second)))
 		d.trace(line)
 		fmt.Fprintln(os.Stderr, line)
 		d.sleep(wait)

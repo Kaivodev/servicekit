@@ -33,24 +33,24 @@ func TestNonzeroHolds(t *testing.T) {
 	for _, key := range []string{"risk_held_usdt_micro", "order_escrow_usdt_micro", "refund_reserved_usdt_micro", "payout_in_flight_usdt_micro"} {
 		b := idleAccountBalances()
 		b.seller[key] = "140277"
-		if got := b.nonzeroHolds(); !slices.Equal(got, []string{"卖方 " + key + "=140277"}) {
+		if got := b.nonzeroHolds(); !slices.Equal(got, []string{"seller " + key + "=140277"}) {
 			t.Errorf("%s: %v", key, got)
 		}
 	}
 	for _, field := range []string{"订单担保冻结", "风控冻结", "退款预留", "出款在途"} {
 		b := idleAccountBalances()
 		b.merchant = strings.Replace(b.merchant, field+" 0.000000", field+" 0.000001", 1)
-		if got := b.nonzeroHolds(); !slices.Equal(got, []string{"商户 " + field + " 0.000001 USDT"}) {
+		if got := b.nonzeroHolds(); !slices.Equal(got, []string{"merchant " + field + " 0.000001 USDT"}) {
 			t.Errorf("%s: %v", field, got)
 		}
 	}
 	b := idleAccountBalances()
 	b.merchant = strings.Replace(b.merchant, "（0 笔）", "（1 笔）", 1)
-	if got := b.nonzeroHolds(); !slices.Equal(got, []string{"商户 待释放 0.000000（1 笔）"}) {
+	if got := b.nonzeroHolds(); !slices.Equal(got, []string{"merchant 待释放 0.000000（1 笔）"}) {
 		t.Fatalf("pending order count: %v", got)
 	}
 	b.seller["risk_held_usdt_micro"] = "140277"
-	if got := b.nonzeroHolds(); !slices.Equal(got, []string{"卖方 risk_held_usdt_micro=140277", "商户 待释放 0.000000（1 笔）"}) {
+	if got := b.nonzeroHolds(); !slices.Equal(got, []string{"seller risk_held_usdt_micro=140277", "merchant 待释放 0.000000（1 笔）"}) {
 		t.Errorf("simultaneous holds: %v", got)
 	}
 }
