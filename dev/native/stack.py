@@ -175,11 +175,11 @@ def change_mode(root, action, mode, endpoint=None):
         (root / "logs.stdout").unlink(missing_ok=True)
 
 
-def demo_config(root):
+def demo_config(root, domain_pool=False):
     """Upgrade the previous native stack without regenerating credentials or database roles."""
     if any(request(name, "pid") for name in services(root)):
         raise ValueError("run down before updating the native demo configuration")
-    upgrade_demo(root)
+    upgrade_demo(root, domain_pool=domain_pool)
 
 
 def epay_on(root):
@@ -235,7 +235,10 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("prepare").add_argument("--files-only", action="store_true", help="defer database provisioning")
+    prep = sub.add_parser("prepare")
+    prep.add_argument("--domain-pool", action="store_true", help="enable the local A154 ingress domain pool")
+    sub.add_parser("demo-config").add_argument("--domain-pool", action="store_true", help="enable the pool on a stopped stack")
+    prep.add_argument("--files-only", action="store_true", help="defer database provisioning")
     build_parser = sub.add_parser("build")
     build_parser.add_argument("--bin-dir", type=Path, help="build separately before prepare")
     build_parser.add_argument("--workspace", action="store_true",
@@ -258,7 +261,7 @@ def main():
     receipt = sub.add_parser("receipt")
     receipt.add_argument("operation", choices=("add", "replay"))
     receipt.add_argument("key")
-    for action in ("demo-config", "deposits-off", "head", "provision", "migrate", "up", "down", "status", "verify", "refresh-market"):
+    for action in ("deposits-off", "head", "provision", "migrate", "up", "down", "status", "verify", "refresh-market"):
         sub.add_parser(action)
     sub.add_parser("ledger-matches").add_argument("mode", choices=("pause", "resume"))
     sub.add_parser("ledger-reader").add_argument("mode", choices=("on", "off"))
@@ -291,7 +294,7 @@ def main():
         cache = os.environ.get("AIPAY_DEV_REDIS_URL")
         if not admin or not cache:
             raise ValueError("set AIPAY_DEV_POSTGRES_ADMIN_URL and AIPAY_DEV_REDIS_URL")
-        prepare(ROOT, admin, cache, os.getenv("AIPAY_DEV_QUEUE_REDIS_URL"))
+        prepare(ROOT, admin, cache, os.getenv("AIPAY_DEV_QUEUE_REDIS_URL"), domain_pool=args.domain_pool)
         if not args.files_only:
             provision()
         return
@@ -346,7 +349,7 @@ def main():
         elif args.action == "build":
             build(ROOT / "bin", args.workspace)
         elif args.action == "demo-config":
-            demo_config(ROOT)
+            demo_config(ROOT, args.domain_pool)
         elif args.action == "epay-on":
             epay_on(ROOT)
             print("Verified native EPay configuration")

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -60,6 +61,9 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	funding := mode == "k8s" && (target == "deposits" || target == "deposit")
 	scope := action
 	if action == "run" {
+		if target == domainPoolScenario {
+			require(mode == "native", "domain-pool requires the native development stack")
+		}
 		require(scenarios[target] != nil || funding || mode == "k8s" && localCapability(target), "unknown scenario")
 		scope = target
 	} else if action == "setup" && target == liveOffPhase {
@@ -116,7 +120,15 @@ func executeContext(ctx context.Context, args []string) (err error) {
 			kube.startForwards()
 		}
 	}
-	loadOrigins := sync.OnceFunc(func() { d.origins = readPortalOrigins(d.env("backend")) })
+	loadOrigins := sync.OnceFunc(func() {
+		env := d.env("backend")
+		d.origins = readPortalOrigins(env)
+		if d.native() && env["AIPAY_INGRESS_DOMAIN_POOL_FILE"] != "" {
+			_, port, err := net.SplitHostPort(env["AIPAY_HTTP_ADDR"])
+			require(err == nil && port != "", "pool mode requires a backend public listener")
+			d.poolPublicAddr = net.JoinHostPort("127.0.0.1", port)
+		}
+	})
 	start := sync.OnceFunc(func() {
 		d.requireGateways()
 		startForwards()

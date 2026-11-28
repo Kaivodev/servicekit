@@ -119,6 +119,7 @@ type driver struct {
 	origins                portalOrigins
 	output                 string
 	liveEPay               bool
+	poolPublicAddr         string
 	data                   map[string]json.RawMessage
 	history                report
 	active                 *result

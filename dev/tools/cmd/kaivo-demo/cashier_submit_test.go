@@ -119,14 +119,15 @@ func TestCashierSubmitAndReturn(t *testing.T) {
 			if got := d.submitEPay(proto, d.createParams(trade.number, trade.amount)); got != link {
 				t.Fatal("missing submitted cashier link")
 			}
-			d.checkCashierRefusals(token)
+			page := d.cashierPage(link)
+			d.checkCashierRefusals(page)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			d.awaitCashier(ctx, token, true)
+			d.awaitCashier(ctx, page, true)
 			if statusViews.Load() != 2 {
 				t.Fatal("return requested before it was ready")
 			}
-			trade.verifyCashierReturn(d.cashierAction(ctx, cashierPath+"/return", token, ""), "platform-order")
+			trade.verifyCashierReturn(d.cashierAction(ctx, cashierPath+"/return", page, ""), "platform-order")
 			for _, bad := range []string{
 				strings.Replace(location, "money=2.00", "money=2.01", 1),
 				location + "&trade_no=platform-order", location + "#fragment",

@@ -283,6 +283,126 @@ class Configuration(unittest.TestCase):
                     digest.update(path.name.encode() + b"\0" + original.replace(os.fsencode(root), b"STATE") + b"\0")
                 self.assertEqual(digest.hexdigest(), expected)
 
+    def test_native_domain_pool_prepare_and_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("verify.verify"), \
+             patch.dict(os.environ, {"AIPAY_DEV_PLATFORM_ORIGIN": "https://ops.example.test"}):
+            root = Path(tmp) / "state"
+            run = subprocess.run
+
+            def skip_devcert(args, **kwargs):
+                if args[0] != "go":
+                    return run(args, **kwargs)
+
+            with patch("subprocess.run", side_effect=skip_devcert):
+                cfg.prepare(root, "postgres://admin@localhost/postgres", "redis://localhost",
+                            "redis://queue:6379", domain_pool=True)
+            path = root / "inputs/backend/domain-pool.json"
+            pool = json.loads(path.read_bytes())
+            self.assertEqual((pool["schema"], pool["environment"], pool["edges"]),
+                             (1, "local", {"main": {"addresses": ["127.0.0.1"]}}))
+            self.assertEqual(pool["domains"], [
+                dict(host=h + ".aipay.test", kind=k, serial=1, edge="main", **weight)
+                for k, h, weight in [("api", "api", {"initial_weight": 100}), ("api", "api2", {}),
+                                     ("cashier", "pay", {"initial_weight": 100}), ("cashier", "pay2", {})]])
+            backend = cfg.read_env(root / "env/backend.env")
+            self.assertEqual(backend["AIPAY_CASHIER_ORIGIN"], "")
+            self.assertEqual(backend["AIPAY_INGRESS_DOMAIN_POOL_FILE"], str(path))
+            self.assertEqual(backend["AIPAY_INGRESS_PROBE_TEST_ONLY_HTTP_ADDR"], backend["AIPAY_HTTP_ADDR"])
+            self.assertEqual(backend["AIPAY_BACKEND_APPROVAL_ORIGINS"], backend["AIPAY_PLATFORM_ORIGIN"])
+            self.assertEqual(backend["AIPAY_BACKEND_APPROVAL_RP_ID"], "ops.example.test")
+            self.assertNotIn("AIPAY_BACKEND_APPROVERS_DATABASE_URL", backend)
+
+            # Upgrade an A153 environment, then repeat with a pre-existing pool file.
+            backend["AIPAY_HTTP_MAX_BODY_BYTES"] = "12345678"
+            original = {k: v for k, v in backend.items() if not k.startswith(("AIPAY_INGRESS_", "AIPAY_BACKEND_APPROVAL_"))}
+            cfg.save_env(root / "env/backend.env", original | {"AIPAY_CASHIER_ORIGIN": "https://pay.aipay.test"})
+            path.unlink()
+            tracked = [*root.glob("inputs/backend/*"), root / "env/provision.env", root / "env/backend-migrate.env"]
+            before = {f: f.read_bytes() for f in tracked}
+            with patch.object(stack, "request", return_value=None):
+                stack.demo_config(root, domain_pool=True)
+                self.assertEqual(json.loads(path.read_bytes()), pool)
+                path.write_text(json.dumps(pool, indent=4))
+                content = path.read_bytes()
+                stack.demo_config(root, domain_pool=True)
+                self.assertEqual(path.read_bytes(), content)
+            self.assertEqual(cfg.read_env(root / "env/backend.env"), backend)
+            self.assertEqual(before, {f: f.read_bytes() for f in tracked})
+            for overrides in ({"AIPAY_ENVIRONMENT": "test"}, {"AIPAY_SELLER_ORIGIN": "https://aipay.test"},
+                              {"AIPAY_PLATFORM_ORIGIN": "https://api2.aipay.test"}):
+                with self.assertRaises(ValueError):
+                    cfg.local_domain_pool(root, backend | overrides)
+
+    def test_native_registry_uses_backend_owner_only_in_pool_mode(self):
+        # Drive the real setup entry point against offline executable fixtures.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("bin", "env", "demo"):
+                (root / name).mkdir()
+            driver = root / "bin/kaivo-demo"
+            subprocess.run(["go", "build", "-o", driver, "./cmd/kaivo-demo"], cwd=cfg.LIBRARY / "dev/tools",
+                           env=os.environ | {"GOWORK": "off"}, check=True)
+            fake = """#!/usr/bin/env python3
+import base64, hashlib, json, os, subprocess, sys
+from pathlib import Path
+service = Path(sys.argv[0]).name
+assert os.environ["AIPAY_" + service.upper() + "_APPROVERS_DATABASE_URL"] == service + "-owner"
+assert "AIPAY_DATABASE_URL" not in os.environ
+assert sys.argv[1] == "approvers"
+db = Path(service + "-fixture.json")
+rows = json.loads(db.read_bytes()) if db.exists() else []
+if sys.argv[2:] == ["list"]:
+    print(json.dumps(rows))
+else:
+    assert sys.argv[2] == "register" and len(sys.argv) == 4
+    decl = json.loads(Path(sys.argv[3]).read_bytes())
+    if service == "backend":
+        assert set(decl) == set("approver_id iam_user_id rp_id credential_id public_key_cose valid_from valid_until".split())
+        assert decl["rp_id"] == "ops.example.test"
+        assert len(base64.b64decode(decl["public_key_cose"], validate=True)) == 77
+        name = Path(sys.argv[3]).stem.removeprefix("backend-")
+        state = json.loads(Path("state.json").read_bytes())
+        cred = state["authenticator/" + name]
+        assert cred["ID"] == decl["credential_id"] and state["user/" + name] == decl["iam_user_id"]
+        assert state["uuid/person/" + name] == decl["approver_id"]
+        pub = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                                      input=base64.b64decode(cred["Key"]))
+        row = {**decl, "spki_sha256": hashlib.sha256(pub).hexdigest(), "key_id": name}
+    else:
+        def digest(field):
+            return hashlib.sha256(base64.urlsafe_b64decode(decl[field] + "===")).hexdigest()
+        row = {**decl, "credential_id_sha256": digest("credential_id"), "public_key_sha256": digest("public_key_cose")}
+    rows.append(row)
+    db.write_text(json.dumps(rows))
+    print(json.dumps([row]))
+"""
+            for service in ("backend", "ledger"):
+                exe = root / "bin" / service
+                exe.write_text(fake)
+                exe.chmod(0o700)
+                cfg.save_env(root / "env" / (service + "-migrate.env"), {"AIPAY_DATABASE_URL": service + "-owner"})
+            cfg.save_env(root / "env/payment.env", {"AIPAY_UPSTREAM_GATEWAY_ADDRESS": "fixture"})
+            backend = {"AIPAY_PLATFORM_ORIGIN": "https://ops.example.test", "AIPAY_DATABASE_URL": "runtime",
+                       "AIPAY_HTTP_ADDR": "127.0.0.1:8080"}
+            # Existing A153 setup checkpoint; native upgrade adds the backend registrations.
+            state = {}
+            for name in ("approver1", "approver2", "approver3"):
+                state["user/" + name] = f"019abcde-0000-7000-8000-00000000000{name[-1]}"
+                if name != "approver3":
+                    state["step/setup/审批登记 " + name] = {"status": "ok"}
+            cfg.dump(root / "demo/state.json", state)
+            setup = [driver, root, cfg.LIBRARY, "setup", "registry"]
+            for pool in (False, True, True):
+                if pool:
+                    backend["AIPAY_INGRESS_DOMAIN_POOL_FILE"] = str(root / "inputs/backend/domain-pool.json")
+                cfg.save_env(root / "env/backend.env", backend)
+                subprocess.run(setup, cwd=root, env=os.environ | {"AIPAY_DEMO_TARGET": "native"},
+                               check=True, stdout=subprocess.PIPE)
+                fixture = root / "demo/backend-fixture.json"
+                self.assertEqual(fixture.exists(), pool)
+                if pool:
+                    self.assertEqual([r["key_id"] for r in json.loads(fixture.read_bytes())], ["approver1", "approver2"])
+
     def test_stack_config_runs_alone(self):
         # deploy's staging generator copies only this file from the pinned
         # checkout and reads its constants with runpy in isolated mode.

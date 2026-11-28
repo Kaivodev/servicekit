@@ -11,6 +11,13 @@ import (
 const cashierSubmit = "cashier-submit"
 
 func (d *driver) submitEPay(proto string, params url.Values) string {
+	status, link := d.submitEPayAt(d.ctx, proto, "", params)
+	require(status == http.StatusSeeOther, "EPay submit must redirect to the buyer cashier with HTTP 303")
+	d.cashierPage(link)
+	return link
+}
+
+func (d *driver) submitEPayAt(ctx context.Context, proto, host string, params url.Values) (int, string) {
 	params.Del("clientip")
 	params.Del("method")
 	d.signEPay(proto, params)
@@ -23,11 +30,13 @@ func (d *driver) submitEPay(proto string, params url.Values) string {
 	} else {
 		req = b.request(http.MethodPost, path, "application/x-www-form-urlencoded", form(params), nil)
 	}
-	status, _, headers := b.sendWithHeaders(req, path)
-	require(status == http.StatusSeeOther, path+" must redirect to the buyer cashier with HTTP 303")
-	link := headers.Get("Location")
-	d.cashierToken(link)
-	return link
+	if host != "" {
+		req.Host = host
+	} else if d.poolPublicAddr != "" {
+		req.Host = poolAPI
+	}
+	status, _, headers := b.sendWithHeaders(req.WithContext(ctx), path)
+	return status, headers.Get("Location")
 }
 
 func (t tradeRun) verifyCashierReturn(location, tradeNo string) {
@@ -47,29 +56,32 @@ func (t tradeRun) verifyCashierReturn(location, tradeNo string) {
 		"signed merchant return differs from the paid order")
 }
 
-func (d *driver) checkCashierRefusals(token string) {
-	d.cashierGet(d.ctx, cashierPath, "invalid", 400)
-	landing := d.cashierAction(d.ctx, cashierPath+"/go", token, d.origins.platform)
-	require(landing == d.origins.cashier+"/c", "cross-origin cashier action must redirect to the tokenless cashier page")
+func (t tradeRun) cashierReturn(page cashierPage, tradeNo string) {
+	ctx, cancel := context.WithTimeout(t.d.ctx, cashierTimeout)
+	defer cancel()
+	t.d.awaitCashier(ctx, page, true)
+	t.verifyCashierReturn(t.d.cashierAction(ctx, cashierPath+"/return", page, ""), tradeNo)
+}
+
+func (d *driver) checkCashierRefusals(page cashierPage) {
+	d.cashierGet(d.ctx, cashierPath, cashierPage{page.origin, "invalid"}, 400)
+	landing := d.cashierAction(d.ctx, cashierPath+"/go", page, d.origins.platform)
+	require(landing == page.origin+"/c", "cross-origin cashier action must redirect to the tokenless cashier page")
 }
 
 func (d *driver) runCashierSubmit() {
-	require(d.origins.cashier != "", "cashier-submit requires a prepared AIPAY_CASHIER_ORIGIN")
+	require(d.poolPublicAddr != "" || d.origins.cashier != "", "cashier-submit requires a prepared AIPAY_CASHIER_ORIGIN")
 	for _, proto := range []string{"v1", "v2"} {
 		t := d.trade(proto, proto)
 		key := d.scope + "/" + t.name
-		token := d.cashierToken(d.required("submit-link/" + key))
+		page := d.cashierPage(d.required("submit-link/" + key))
 		t.step("Reject an invalid token and cross-origin navigation", func() {
-			d.checkCashierRefusals(token)
+			d.checkCashierRefusals(page)
 		})
 		t.paid(1)
 		t.notify()
 		t.step("Verify the signed merchant return", func() {
-			ctx, cancel := context.WithTimeout(d.ctx, cashierTimeout)
-			defer cancel()
-			d.awaitCashier(ctx, token, true)
-			location := d.cashierAction(ctx, cashierPath+"/return", token, "")
-			t.verifyCashierReturn(location, d.required("trade-no/"+key))
+			t.cashierReturn(page, d.required("trade-no/"+key))
 		})
 		t.release()
 	}

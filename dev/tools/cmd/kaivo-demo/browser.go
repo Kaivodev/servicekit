@@ -178,7 +178,19 @@ func (b *browser) submitRecent(c portalCommand) object {
 	})
 }
 
-func (b *browser) portalAPI(method, path, key string, body object, grant string, reauthenticate func([]byte) string) object {
+func (b *browser) portalLabel(path string) string {
+	displayPath, _, _ := strings.Cut(path, "?")
+	label := b.prefix + displayPath
+	if strings.HasPrefix(displayPath, "/auth/challenges/") {
+		label = b.prefix + "/auth/challenges/{id}"
+		if strings.HasSuffix(displayPath, "/verify") {
+			label += "/verify"
+		}
+	}
+	return label
+}
+
+func (b *browser) portalExchange(method, path, label, key string, body object, grant string) (int, []byte, http.Header) {
 	var data []byte
 	h := map[string]string{}
 	if grant != "" {
@@ -192,20 +204,15 @@ func (b *browser) portalAPI(method, path, key string, body object, grant string,
 		}
 		h["Idempotency-Key"] = key
 		data = encoded(body)
-	}
-	displayPath, _, _ := strings.Cut(path, "?")
-	label := b.prefix + displayPath
-	if strings.HasPrefix(displayPath, "/auth/challenges/") {
-		label = b.prefix + "/auth/challenges/{id}"
-		if strings.HasSuffix(displayPath, "/verify") {
-			label += "/verify"
-		}
-	}
-	if method != "GET" {
 		keys := slices.Sorted(maps.Keys(body))
 		b.d.trace(fmt.Sprintf("%s %s · fields %s · idempotency %s", method, label, strings.Join(keys, ","), h["Idempotency-Key"]))
 	}
-	code, out, headers := b.sendWithHeaders(b.request(method, b.prefix+path, "application/json", data, h), label)
+	return b.sendWithHeaders(b.request(method, b.prefix+path, "application/json", data, h), label)
+}
+
+func (b *browser) portalAPI(method, path, key string, body object, grant string, reauthenticate func([]byte) string) object {
+	label := b.portalLabel(path)
+	code, out, headers := b.portalExchange(method, path, label, key, body, grant)
 	var env struct {
 		Code    int
 		Data    object

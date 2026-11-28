@@ -30,6 +30,14 @@ python3 dev/native/stack.py down
 - ledger 启动时从 `AIPAY_LEDGER_DEV_USD_RATES_FILE` 载入 `inputs/ledger/usd-rates.json`，默认每 30 秒重读。文件是 JSON 数组，每个行情分钟追加一条 USDT/USD 观测，`observed_at` 取该分钟的 UTC 起点，`dev-a` 和 `dev-b` 分别报价 `1.0000` 和 `0.9999`。同一分钟重复刷新沿用原记录。追加后超过 64 KiB 时会报错并保留原文件，可归档已登记的旧观测后再刷新。
 - 商户通知若要实际投递，在 prepare 前提供 `AIPAY_NOTIFIER_EGRESS_PROXY` 和 `AIPAY_NOTIFIER_ALLOWED_HOSTS`，并提供匹配商户地址的回执端。原生演示使用本地 CONNECT 代理 3128 和精确主机 localhost。开发 bot 已配置本地测试 token 和 webhook secret，Bot API 测试端预留 9081。本机驱动提供这两个测试端，浏览器 Cookie 处理方式见下文。
 
+### 本机域名池（A154）
+
+默认仍用 A153 单域名收银台 `https://pay.aipay.test`。新本机栈用 `python3 -B dev/native/stack.py prepare --domain-pool` 开启池模式。已准备的本机栈可在停机时用 `demo-config --domain-pool` 升级。升级沿用已有凭据、审批人软件密钥和池文件。
+
+准备阶段生成 `inputs/backend/domain-pool.json`，环境为 `local`，唯一的 `main` 边缘地址为 `127.0.0.1`。默认接口和收银台分别为 `api.aipay.test`、`pay.aipay.test`，初始权重均为 100。备用主机为 `api2.aipay.test`、`pay2.aipay.test`。backend 清空固定收银台 Origin，采用管理端 WebAuthn RP ID 与 Origin。此模式忽略单域名配置项 `AIPAY_DEV_CASHIER_ORIGIN`。驱动保留实际链接的 Host，直连 backend 公网监听 `127.0.0.1:8080`。`9080` 是 upstream-sim 的端口。开发探测也直连 backend，机器无需配置 DNS。
+
+验收需要包含 backend 迁移 000007 的版本（`wip/a154-backend` 合入后的版本）、IAM 迁移 000023、对应的 12 条 IAM 路由，以及已开通的 EPay 模拟通道。按本页步骤构建、迁移并启动独立的验收栈，保持 `demo serve` 运行。新栈执行完整 `demo setup`。已完成 setup 的栈补跑 `demo setup registry`。池模式会用 backend 属主连接登记原有两名审批人。运行 `python3 -B dev/native/stack.py demo run domain-pool`。八项判据与恢复行为见[域名池验收表](demo.md#本机域名池验收)。
+
 ### Portal origins and partner invitations
 
 Set `AIPAY_DEV_PLATFORM_ORIGIN`, `AIPAY_DEV_SELLER_ORIGIN` and `AIPAY_DEV_CASHIER_ORIGIN` before native or Compose `prepare`. Their respective defaults are `https://admin.aipay.test`, `https://seller.aipay.test` and `https://pay.aipay.test`. An unset or empty variable uses its own default. Use three distinct lowercase HTTPS hostnames with at least two DNS labels and no port or trailing slash. The platform hostname is the WebAuthn RP ID. An existing stack keeps its prepared origins.

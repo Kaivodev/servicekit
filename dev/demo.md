@@ -31,6 +31,25 @@ stack demo run cancel
 
 `epay-on` supports stopped native gateway stacks with either mTLS or plaintext gRPC. `build --workspace` 会更新驱动，并用临时 modfile、`GOWORK=off` 从 `./cmd/upstream-sim` 重编原栈的模拟器。开通阶段沿用 md5 断点，对仍使用旧上限的通道双批限额，再完成 EPay 的发布、绑定与核验。若 `stack coverage status` 显示 attestation，放币和取消需要有效证明，可在停机期间、`up` 之前执行 `stack coverage file`。
 
+## 本机域名池验收
+
+在独立的 native 栈使用 `prepare --domain-pool`，已有停机栈使用 `demo-config --domain-pool`。backend 须包含 `wip/a154-backend` 的迁移 000007，IAM 须有 000023。迁移后完成常规 setup，已有 setup 补跑 `demo setup registry`。保持模拟器、`demo serve`、两套网关和已开通的 V1、V2 商户应用可用。执行 `python3 -B dev/native/stack.py demo run domain-pool`。
+
+驱动先读取全部四个主机的最近探测。DNS、TLS 须标记为测试通过，HTTPS 须在本机公网端口实测通过。收银台必须已有真实 SPA 检查结果，报告记录其布尔值。当前 backend 公网监听未托管伙伴的 `/c` 静态页面，SPA 可显示失败。backend 启用闸门检查最近十分钟的 DNS、TLS 和 HTTPS。
+
+| 步骤 | 通过判据 |
+| --- | --- |
+| 1. 初始主机 | 默认层指向 `api`、`pay`。经主接口提交 2.00 元 EPay 订单，在模拟器付款，核对通知、签名回跳、独立放币及余额。 |
+| 2. 双人启用 `api2` | 运营提交，两名已登记审批人依次签同一 `request_digest`。第一票后在 `api2` 建单仍得 HTTP 421。第二票执行后五秒内，同一请求在 `api2` 得 303 和 `pay` 链接。 |
+| 3. 单人排空 `pay` | 双批启用 `pay2` 并加入默认收银台分配。单人 drain 后，新链接指向 `pay2`，排空前的 `pay` 链接仍能付款并完成签名回跳。 |
+| 4. 单人停用 `pay` | 原链接的 API 返回 HTTP 200、业务码 410。用相同商户单号和参数重新提交，获取 `pay2` 的新令牌，平台订单 ID 与交易号均相同。 |
+| 5. 最后一个收银台 | 单人停用 `pay2` 须返回 HTTP 409，字符串错误码为 `INGRESS_DOMAIN_LAST_ACTIVE`。 |
+| 6. 应用专属接口 | 双批将 `api2` 设为专属，再分配给 V1 应用。该应用建单成功并有使用记录，另一已签名的 V2 应用在那里得到 421。有效分配与商户 bot 的 `/app` 均指向 `api2`。 |
+| 7. 专属接口停用 | 单人停用 `api2` 后，有效分配报告 `source=fallback`、`layer=default`，应用能在 `api` 建单，`/app` 显示该默认地址。 |
+| 8. 主机隔离 | 在池外主机建单得到 HTTP 421，在接口主机调用收银台 API 得到 HTTP 404。 |
+
+成功后驱动恢复 `api`、`pay` 的默认权重，清除演示应用覆盖和 `api2` 的专属标记，两个备用域名保持停用。backend 保留审批历史与递增版本。再次执行使用新的订单号与命令键，中断后沿用当次断点。各主机在表中省略了相同后缀 `.aipay.test`。
+
 ## 通道与金额
 
 | 模式与通道 | 模拟器账户 | 金额范围（分） | 场景及每单金额 |

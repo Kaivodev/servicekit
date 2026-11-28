@@ -222,7 +222,7 @@ func TestCashierStopsWhenServerStopsPolling(t *testing.T) {
 		fmt.Fprint(w, `{"code":200,"data":{"state":"paid","poll_after_ms":0,"return_ready":false}}`)
 	})
 	token := b64.EncodeToString(random(32))
-	if msg := failureText(func() { d.awaitCashier(t.Context(), token, true) }); !strings.Contains(msg, "stopped polling") || requests != 1 {
+	if msg := failureText(func() { d.awaitCashier(t.Context(), cashierPage{testCashierOrigin, token}, true) }); !strings.Contains(msg, "stopped polling") || requests != 1 {
 		t.Fatalf("driver kept polling after poll_after_ms 0: %q after %d requests", msg, requests)
 	}
 }

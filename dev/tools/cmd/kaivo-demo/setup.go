@@ -132,27 +132,7 @@ func (d *driver) registration() {
 		d.step("审批登记 "+n, func() {
 			key := d.credential(n)
 			person, user := d.key("person/"+n), d.required("user/"+n)
-			from := d.value("registry-start", func() string { return time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339) })
-			start, e := time.Parse(time.RFC3339, from)
-			check(e)
-			until := start.Add(7 * 24 * time.Hour).Format(time.RFC3339)
-			p := d.declaration("payment-"+n, object{"approver_id": person, "iam_user_id": user, "credential_id": key.ID, "rp_id": d.origins.rpID(), "public_key_cose": key.cose(), "valid_from": from, "valid_until": until})
-			var entries []object
-			decode(d.owner("payment", "AIPAY_PAYMENT_APPROVERS_DATABASE_URL", "approvers", "list"), &entries)
-			private, e := x509.ParseECPrivateKey(key.Key)
-			check(e)
-			fingerprint := spkiFingerprint(&private.PublicKey)
-			paymentKey := ""
-			for _, r := range entries {
-				if r["approver_id"] == person && r["iam_user_id"] == user && r["spki_sha256"] == fingerprint && r["revoked_at"] == nil {
-					paymentKey = str(r, "key_id")
-				}
-			}
-			if paymentKey == "" {
-				decode(d.owner("payment", "AIPAY_PAYMENT_APPROVERS_DATABASE_URL", "approvers", "register", p), &entries)
-				require(len(entries) == 1 && entries[0]["spki_sha256"] == fingerprint, "payment registrar fingerprint mismatch")
-				paymentKey = str(entries[0], "key_id")
-			}
+			paymentKey, from, until := d.registerApprovalKey("payment", n)
 			for _, registry := range []string{"approvers", "dispute-approvers"} {
 				kid := d.key(n + "/reconciliation")
 				if registry == "dispute-approvers" {
@@ -164,9 +144,52 @@ func (d *driver) registration() {
 			d.evidence("payment_key_id", paymentKey)
 		})
 	}
+	if d.poolPublicAddr != "" {
+		for _, n := range approvers {
+			d.liveStep("Backend 审批登记 "+n, func() {
+				kid, _, _ := d.registerApprovalKey("backend", n)
+				d.evidence("backend_key_id", kid)
+			})
+		}
+	}
 	for _, n := range []string{"approver1", "approver2", "approver3"} {
 		d.liveStep("Register ledger "+n, func() { d.registerLedgerApprover(n) })
 	}
+}
+
+// Payment and backend accept the same offline COSE declaration.
+func (d *driver) registerApprovalKey(service, n string) (string, string, string) {
+	dbvar := "AIPAY_" + strings.ToUpper(service) + "_APPROVERS_DATABASE_URL"
+	key := d.credential(n)
+	person, user := d.key("person/"+n), d.required("user/"+n)
+	from := d.value("registry-start", func() string { return time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339) })
+	start, e := time.Parse(time.RFC3339, from)
+	check(e)
+	until := start.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	p := d.declaration(service+"-"+n, object{"approver_id": person, "iam_user_id": user, "credential_id": key.ID, "rp_id": d.origins.rpID(), "public_key_cose": key.cose(), "valid_from": from, "valid_until": until})
+	var entries []object
+	decode(d.owner(service, dbvar, "approvers", "list"), &entries)
+	private, e := x509.ParseECPrivateKey(key.Key)
+	check(e)
+	fingerprint := spkiFingerprint(&private.PublicKey)
+	var active object
+	for _, r := range entries {
+		if r["approver_id"] == person && r["iam_user_id"] == user && r["spki_sha256"] == fingerprint && r["revoked_at"] == nil {
+			active = r
+		}
+	}
+	if active == nil {
+		decode(d.owner(service, dbvar, "approvers", "register", p), &entries)
+		require(len(entries) == 1 && entries[0]["spki_sha256"] == fingerprint, service+" registrar fingerprint mismatch")
+		active = entries[0]
+	}
+	if service == "backend" {
+		require(active["rp_id"] == d.origins.rpID() && active["approver_id"] == person && active["iam_user_id"] == user &&
+			active["revoked_at"] == nil && sameInstant(active["valid_from"], from) && sameInstant(active["valid_until"], until),
+			"backend registrar declaration mismatch")
+		require(time.Now().Before(start.Add(7*24*time.Hour)), "backend approver registration expired")
+	}
+	return str(active, "key_id"), from, until
 }
 
 func (d *driver) registerLedgerApprover(n string) {

@@ -226,7 +226,7 @@ def dev_cert_days(environ=os.environ):
     return int(value)
 
 
-def dev_portal_origins(environ=os.environ):
+def dev_portal_origins(environ=os.environ, *, domain_pool=False):
     label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
     def origin(variable, default):
@@ -241,7 +241,7 @@ def dev_portal_origins(environ=os.environ):
 
     platform = origin("AIPAY_DEV_PLATFORM_ORIGIN", "https://admin.aipay.test")
     seller = origin("AIPAY_DEV_SELLER_ORIGIN", "https://seller.aipay.test")
-    cashier = origin("AIPAY_DEV_CASHIER_ORIGIN", "https://pay.aipay.test")
+    cashier = "" if domain_pool else origin("AIPAY_DEV_CASHIER_ORIGIN", "https://pay.aipay.test")
     if cashier in (platform, seller):
         raise ValueError("AIPAY_DEV_CASHIER_ORIGIN must have a different host from the platform and seller origins")
     if platform == seller:
@@ -519,7 +519,61 @@ def demo_settings(root, svc, compose):
     return {}
 
 
-def upgrade_demo(root, compose=False):
+def local_domain_pool(root, env):
+    """Enable the native fixture without replacing existing pool data or credentials."""
+    if env.get("AIPAY_ENVIRONMENT") != "development":
+        raise ValueError("the local probe override requires development")
+    platform = env["AIPAY_PLATFORM_ORIGIN"]
+    reserved = [urlsplit(origin).hostname for origin in (platform, env["AIPAY_SELLER_ORIGIN"])]
+    domains = []
+    for kind, prefix in (("api", "api"), ("cashier", "pay")):
+        for suffix in ("", "2"):
+            host = f"{prefix}{suffix}.aipay.test"
+            if any(host == h or host.endswith("." + h) for h in reserved):
+                raise ValueError(f"pool host {host} conflicts with a portal origin")
+            entry = dict(host=host, kind=kind, serial=1, edge="main")
+            if not suffix:
+                entry["initial_weight"] = 100
+            domains.append(entry)
+    path = root / "inputs/backend/domain-pool.json"
+    settings = {
+        "AIPAY_INGRESS_DOMAIN_POOL_FILE": str(path),
+        "AIPAY_BACKEND_APPROVAL_ORIGINS": platform,
+        "AIPAY_BACKEND_APPROVAL_RP_ID": urlsplit(platform).hostname,
+        "AIPAY_INGRESS_PROBE_TEST_ONLY_HTTP_ADDR": "127.0.0.1:" + env["AIPAY_HTTP_ADDR"].rsplit(":", 1)[1],
+    }
+    for key, value in settings.items():
+        if env.get(key) and env[key] != value:
+            raise ValueError(f"{key} conflicts with the local domain pool")
+    if not path.exists():
+        dump(path, dict(schema=1, environment="local", edges={"main": {"addresses": ["127.0.0.1"]}}, domains=domains))
+    env.update(settings, AIPAY_CASHIER_ORIGIN="")
+
+
+def upgrade_routes(root):
+    table = root / "inputs/iam/routes.json"
+    current = json.loads(table.read_text())
+    by_path = {(r["method"], r["path"]): r for r in current}
+    for rule in routes():
+        key = rule["method"], rule["path"]
+        if key in by_path and by_path[key] != rule:
+            raise ValueError("conflicting IAM route: " + " ".join(key))
+        by_path[key] = rule
+    if list(by_path.values()) != current:
+        dump(table, list(by_path.values()))
+
+
+def upgrade_demo(root, compose=False, *, domain_pool=False):
+    if domain_pool:
+        path = root / "env/backend.env"
+        previous = read_env(path)
+        values = previous.copy()
+        local_domain_pool(root, values)
+        upgrade_routes(root)
+        if values != previous:
+            save_env(path, values, mode=path.stat().st_mode & 0o777)
+        return
+
     def inputs(svc):
         return Path("/run/kaivo/inputs") if compose else root / "inputs" / svc
 
@@ -536,15 +590,7 @@ def upgrade_demo(root, compose=False):
     else:
         ensure_report_key(root)
     seller_ceremony_env(root, read_env(root / "env/iam-migrate.env")["AIPAY_DATABASE_URL"])
-    table = root / "inputs/iam/routes.json"
-    current = json.loads(table.read_text())
-    by_path = {(r["method"], r["path"]): r for r in current}
-    for rule in routes():
-        key = rule["method"], rule["path"]
-        if key in by_path and by_path[key] != rule:
-            raise ValueError("conflicting IAM route: " + " ".join(key))
-        by_path[key] = rule
-    write(table, json.dumps(list(by_path.values()), separators=(",", ":")) + "\n")
+    upgrade_routes(root)
     if not compose and (root / "transport.plaintext").is_file():
         switch_gateways(root, plaintext=True)
     else:
@@ -581,10 +627,10 @@ def upgrade_demo(root, compose=False):
         save_env(path, values | {"AIPAY_NOTIFIER_ALLOWED_HOSTS": "localhost"})
 
 
-def prepare(root, admin, cache, queue, compose=False):
+def prepare(root, admin, cache, queue, compose=False, *, domain_pool=False):
     """Callers supply only the fixed stack directory, and set umask 077."""
     cert_days = dev_cert_days()
-    platform_origin, seller_origin, cashier_origin = dev_portal_origins()
+    platform_origin, seller_origin, cashier_origin = dev_portal_origins(domain_pool=domain_pool)
     rp_id = platform_origin.removeprefix("https://")
     root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     root.mkdir(mode=0o700)  # Exclusive and outside all repositories.
@@ -698,6 +744,8 @@ def prepare(root, admin, cache, queue, compose=False):
                               TELEGRAM_WEBHOOK_URL="https://merchant.aipay.test/telegram/webhook", TELEGRAM_BOT_TOKEN_FILE=inputs / "bot-token",
                               TELEGRAM_WEBHOOK_SECRET=secrets.token_urlsafe(32), TELEGRAM_API_BASE_URL="http://127.0.0.1:9081")
             env = {"AIPAY_" + k: str(v) for k, v in values.items()}
+            if svc == "backend" and domain_pool:
+                local_domain_pool(root, env)
             env.update(telegram_settings(root, svc, compose, env, write))
             for name, peer in GATEWAYS.items():
                 if peer == svc:

@@ -37,15 +37,17 @@ func cashierLinkParts(link string) (origin, token string, ok bool) {
 	return origin, token, err == nil && u.Host != "" && origin == "https://"+u.Host
 }
 
-func (d *driver) buyerToken(link string) (string, bool) {
+type cashierPage struct{ origin, token string }
+
+func (d *driver) buyerToken(link string) (cashierPage, bool) {
 	origin, token, ok := cashierLinkParts(link)
-	return token, ok && origin == d.origins.cashier
+	return cashierPage{origin, token}, ok && (origin == d.origins.cashier || d.poolPublicAddr != "" && (origin == "https://"+poolPay || origin == "https://"+poolPay2))
 }
 
-func (d *driver) cashierToken(link string) string {
-	token, ok := d.buyerToken(link)
+func (d *driver) cashierPage(link string) cashierPage {
+	page, ok := d.buyerToken(link)
 	require(ok, "unexpected cashier link")
-	return token
+	return page
 }
 
 type cashierView struct {
@@ -60,19 +62,22 @@ type cashierView struct {
 
 // Dial the public listener directly. The token belongs only in the authorization
 // header or action form. Redirect destinations and response bodies stay out of traces.
-func (d *driver) cashierRequest(ctx context.Context, method, path, token, origin string) *http.Response {
+func (d *driver) cashierRequest(ctx context.Context, method, path string, page cashierPage, origin string) *http.Response {
 	var body io.Reader
 	if method == http.MethodPost {
-		body = strings.NewReader(url.Values{"token": {token}}.Encode())
+		body = strings.NewReader(url.Values{"token": {page.token}}.Encode())
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+d.addresses().public+path, body)
 	check(err)
-	req.Host = strings.TrimPrefix(d.origins.cashier, "https://")
+	req.Host = strings.TrimPrefix(page.origin, "https://")
 	req.Header.Set("User-Agent", desktopAgent)
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	} else {
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Authorization", "Bearer "+page.token)
+	}
+	if method == http.MethodPost && d.poolPublicAddr != "" && origin == "" {
+		origin = page.origin
 	}
 	if origin != "" {
 		req.Header.Set("Origin", origin)
@@ -86,8 +91,14 @@ func (d *driver) cashierRequest(ctx context.Context, method, path, token, origin
 	return res
 }
 
-func (d *driver) cashierGet(ctx context.Context, path, token string, wantCode int) cashierView {
-	res := d.cashierRequest(ctx, http.MethodGet, path, token, "")
+func (d *driver) cashierGet(ctx context.Context, path string, page cashierPage, wantCode int) cashierView {
+	code, view := d.cashierResult(ctx, path, page)
+	require(code == wantCode, fmt.Sprintf("cashier API returned envelope code %d, expected %d", code, wantCode))
+	return view
+}
+
+func (d *driver) cashierResult(ctx context.Context, path string, page cashierPage) (int, cashierView) {
+	res := d.cashierRequest(ctx, http.MethodGet, path, page, "")
 	defer res.Body.Close()
 	require(res.StatusCode == http.StatusOK, fmt.Sprintf("cashier API returned HTTP %d", res.StatusCode))
 	var env struct {
@@ -97,24 +108,23 @@ func (d *driver) cashierGet(ctx context.Context, path, token string, wantCode in
 	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	check(ctx.Err())
 	require(err == nil && decodeJSON(data, &env) == nil, "invalid cashier API envelope")
-	require(env.Code == wantCode, fmt.Sprintf("cashier API returned envelope code %d, expected %d", env.Code, wantCode))
-	return env.Data
+	return env.Code, env.Data
 }
 
-func (d *driver) cashierAction(ctx context.Context, path, token, origin string) string {
-	res := d.cashierRequest(ctx, http.MethodPost, path, token, origin)
+func (d *driver) cashierAction(ctx context.Context, path string, page cashierPage, origin string) string {
+	res := d.cashierRequest(ctx, http.MethodPost, path, page, origin)
 	defer res.Body.Close()
 	require(res.StatusCode == http.StatusSeeOther, fmt.Sprintf("%s returned HTTP %d, expected 303", path, res.StatusCode))
 	return res.Header.Get("Location")
 }
 
-func (d *driver) awaitCashier(ctx context.Context, token string, forReturn bool) cashierView {
+func (d *driver) awaitCashier(ctx context.Context, page cashierPage, forReturn bool) cashierView {
 	path := cashierPath
 	if forReturn {
 		path += "/status"
 	}
 	for {
-		view := d.cashierGet(ctx, path, token, 200)
+		view := d.cashierGet(ctx, path, page, 200)
 		switch view.State {
 		case "preparing", "ready", "paid", "expired", "closed", "failed":
 			d.evidence("cashier_state", view.State)
@@ -148,15 +158,15 @@ func (d *driver) resolveCashier(link string) string {
 	if d.simulatorLink(link) {
 		return link
 	}
-	token := d.cashierToken(link)
+	page := d.cashierPage(link)
 	d.evidence("cashier_link", paymentLinkEvidence(link))
 	ctx, cancel := context.WithTimeout(d.ctx, cashierTimeout)
 	defer cancel()
-	view := d.awaitCashier(ctx, token, false)
+	view := d.awaitCashier(ctx, page, false)
 	var upstream string
 	switch view.Instruction.Kind {
 	case "url":
-		upstream = d.cashierAction(ctx, cashierPath+"/go", token, "")
+		upstream = d.cashierAction(ctx, cashierPath+"/go", page, "")
 	case "qrcode":
 		upstream = view.Instruction.QRCode
 	default:

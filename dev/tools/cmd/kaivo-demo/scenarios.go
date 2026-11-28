@@ -59,7 +59,12 @@ func (d *driver) signEPay(version string, v url.Values) {
 
 func (d *driver) signedEPay(version, path string, v url.Values) (int, object) {
 	d.signEPay(version, v)
-	code, body := d.browser("merchant").http("POST", path, path, "application/x-www-form-urlencoded", form(v), nil)
+	b := d.browser("merchant")
+	req := b.request("POST", path, "application/x-www-form-urlencoded", form(v), nil)
+	if d.poolPublicAddr != "" {
+		req.Host = poolAPI
+	}
+	code, body := b.send(req, path)
 	var r object
 	decode(body, &r)
 	if version == "v2" {
@@ -143,7 +148,7 @@ func scenarioOrder(scenario string) (amount, channel string) {
 	switch scenario {
 	case livePhase:
 		return "1.11", epayChannel
-	case cashierSubmit, "main", "duplicates", "dispute", "seller-offline", "bot-notices", "statement", "archived-work", "cancel", a144NotSent, a144NotFound,
+	case domainPoolScenario, cashierSubmit, "main", "duplicates", "dispute", "seller-offline", "bot-notices", "statement", "archived-work", "cancel", a144NotSent, a144NotFound,
 		a145NeverSent, a145StaleBinding, a145UnpaidBeforeT, a145LatePayment, a145Refusals, kQueryTransient, kLedgerCancelEvent, disputeReturn, disputePaidRelease, disputePaidRace:
 		return "2.00", epayChannel
 	default:
@@ -232,7 +237,7 @@ func (d *driver) trade(name, proto string) tradeRun {
 	t.step("下单与冻结", func() {
 		v := d.createParams(t.number, amount)
 		var link, replyTradeNo string
-		if d.scope == cashierSubmit {
+		if d.history.Scenario == cashierSubmit || d.history.Scenario == domainPoolScenario {
 			link = d.submitEPay(proto, v)
 			d.put("submit-link/"+k, link)
 		} else {
@@ -701,6 +706,18 @@ func (d *driver) releasedTrade(copies int) {
 
 func (d *driver) run(s string) {
 	var complete bool
+	if s == domainPoolScenario {
+		require(d.poolPublicAddr != "", "domain-pool requires native prepare or demo-config --domain-pool")
+		// Keep the same private write checkpoints until restoration succeeds.
+		run := d.value("domain-pool/run", id)
+		if d.read("finished/"+s+"/"+run, &complete) && complete {
+			run = id()
+			d.history.Started = time.Now().UTC().Format(time.RFC3339)
+			d.history.Steps = nil
+			d.put("domain-pool/run", run)
+		}
+		d.scope = s + "/" + run
+	}
 	if s == "settle-refunds" {
 		scenarios[s](d)
 		return

@@ -37,6 +37,15 @@ type demoEnvironment interface {
 }
 
 type endpoints struct{ public, admin, seller, sim, gateway, cashier, notify string }
+
+func (d *driver) addresses() endpoints {
+	e := d.demoEnvironment.addresses()
+	if d.poolPublicAddr != "" {
+		e.public = d.poolPublicAddr
+	}
+	return e
+}
+
 type nativeEnvironment struct{ root, repo, dir string }
 
 func (nativeEnvironment) native() bool              { return true }
