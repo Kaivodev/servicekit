@@ -35,6 +35,33 @@ func (k *kubeEnvironment) refreshMarket() {
 	k.waitProjection()
 }
 
+type rateWait struct {
+	description string
+	limit       time.Duration
+	query       string
+	args        []any
+}
+
+func (k *kubeEnvironment) ledgerRateWait() rateWait {
+	if k.env("ledger")["AIPAY_LEDGER_DEV_USD_RATES_FILE"] == "" {
+		return rateWait{
+			description: "the ledger market collector to register a fresh USDT/USD rate",
+			limit:       15 * time.Minute,
+			query: `SELECT version FROM ledger_usd_rates WHERE asset='USDT' AND NOT carried_over
+				AND observed_at BETWEEN now() - interval '15 minutes' AND now() LIMIT 1`,
+		}
+	}
+	var quote struct{ Minute time.Time }
+	decode(k.field(k.namespaces["business"], "configmap", "payment-inputs", "rate.json"), &quote)
+	require(!quote.Minute.IsZero(), "missing refreshed market minute")
+	return rateWait{
+		description: "ledger to import the refreshed USDT/USD observation",
+		limit:       time.Minute,
+		query:       "SELECT version FROM ledger_usd_rates WHERE asset='USDT' AND observed_at=$1 LIMIT 1",
+		args:        []any{quote.Minute},
+	}
+}
+
 func (k *kubeEnvironment) waitProjection() {
 	k.pause(k.syncDelay)
 }

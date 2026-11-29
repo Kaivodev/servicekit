@@ -294,11 +294,9 @@ func (d *driver) refreshMarket() {
 	}
 	d.demoEnvironment.refreshMarket()
 	if k, ok := d.demoEnvironment.(*kubeEnvironment); ok {
-		var quote struct{ Minute time.Time }
-		decode(k.field(k.namespaces["business"], "configmap", "payment-inputs", "rate.json"), &quote)
-		require(!quote.Minute.IsZero(), "missing refreshed market minute")
-		d.waitFor("ledger to import the refreshed USDT/USD observation", time.Minute, func() bool {
-			return len(d.rows("ledger", "ledger_usd_rates", "SELECT version FROM ledger_usd_rates WHERE asset='USDT' AND observed_at=$1 LIMIT 1", quote.Minute)) == 1
+		wait := k.ledgerRateWait()
+		d.waitFor(wait.description, wait.limit, func() bool {
+			return len(d.rows("ledger", "ledger_usd_rates", wait.query, wait.args...)) == 1
 		})
 	}
 }

@@ -145,6 +145,39 @@ func TestKubeMarketPipe(t *testing.T) {
 	}
 }
 
+func TestKubeLedgerRateWaitDevFile(t *testing.T) {
+	k := fakeKube(t)
+	k.configs["ledger"] = map[string]string{"AIPAY_LEDGER_DEV_USD_RATES_FILE": "/inputs/usd-rates.json"}
+	minute := time.Date(2026, 11, 28, 10, 17, 0, 0, time.UTC)
+	cm := object{"data": object{"rate.json": string(encoded(object{"minute": minute}))}}
+	check(atomic(filepath.Join(k.dir, k.namespaces["business"]+"_payment-inputs.json"), encoded(cm)))
+
+	wait := k.ledgerRateWait()
+	if wait.limit != time.Minute || wait.query != "SELECT version FROM ledger_usd_rates WHERE asset='USDT' AND observed_at=$1 LIMIT 1" || !reflect.DeepEqual(wait.args, []any{minute}) {
+		t.Fatalf("unexpected development rate wait: %+v", wait)
+	}
+}
+
+func TestKubeLedgerRateWaitCollector(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"absent": {},
+		"empty":  {"AIPAY_LEDGER_DEV_USD_RATES_FILE": ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := fakeKube(t)
+			k.configs["ledger"] = env
+			wait := k.ledgerRateWait()
+			if wait.limit != 15*time.Minute || !strings.Contains(wait.description, "ledger market collector") {
+				t.Fatalf("unexpected collector wait: %+v", wait)
+			}
+			query := strings.Join(strings.Fields(wait.query), " ")
+			if query != "SELECT version FROM ledger_usd_rates WHERE asset='USDT' AND NOT carried_over AND observed_at BETWEEN now() - interval '15 minutes' AND now() LIMIT 1" || len(wait.args) != 0 {
+				t.Fatalf("unexpected collector query: %s %v", query, wait.args)
+			}
+		})
+	}
+}
+
 // Each candidate covers the eight driver ports and the simulator. Keep the
 // entire block out of the range used by automatic outbound and listener binds.
 func forwardTestBlocks(t *testing.T) []int {

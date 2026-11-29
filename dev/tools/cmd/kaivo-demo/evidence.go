@@ -99,7 +99,7 @@ func (d *driver) checkDepositRate(receipt object) {
 		WHERE asset='USDT' AND observed_at <= $1
 		ORDER BY observed_at DESC, created_at DESC, version DESC LIMIT 1`, confirmedAt)
 	if len(rows) == 0 {
-		stop("ledger has no USDT/USD rate as of the receipt confirmation time %s. Run refresh-market and check that ledger loaded AIPAY_LEDGER_DEV_USD_RATES_FILE. If the receipt predates the first observation, refresh market data in a new isolated stack before creating the transfer", confirmedAt.UTC().Format(time.RFC3339))
+		stop("ledger has no USDT/USD rate as of receipt confirmation %s. Before creating a new transfer, run refresh-market and check that ledger loaded AIPAY_LEDGER_DEV_USD_RATES_FILE if configured, or check the ledger market collector and its egress proxy", confirmedAt.UTC().Format(time.RFC3339))
 	}
 	d.evidence("ledger_usd_rate", rows[0])
 }
