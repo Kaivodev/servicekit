@@ -22,12 +22,13 @@ func (d *driver) rows(owner, source, query string, args ...any) []object {
 }
 
 func (d *driver) queryRows(parent context.Context, owner, source, query string, args ...any) ([]object, error) {
+	if k, ok := d.demoEnvironment.(*kubeEnvironment); ok {
+		return k.queryRows(parent, owner, source, query, args...)
+	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	var c *pgx.Conn
 	var e error
-	// A forwarded connection may fail while a dead port-forward is being
-	// replaced; database() restarts it, so retry briefly before giving up.
 	for attempt := 1; attempt <= 4; attempt++ {
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, 5*time.Second)
 		cfg := d.database(owner)
@@ -49,14 +50,21 @@ func (d *driver) queryRows(parent context.Context, owner, source, query string, 
 		return nil, errors.New(owner + " evidence connection failed")
 	}
 	defer c.Close(ctx)
+	return readEvidenceRows(ctx, c, source, query, args...)
+}
+
+func readEvidenceRows(ctx context.Context, c *pgx.Conn, source, query string, args ...any) ([]object, error) {
+	failed := func(message string, cause error) error {
+		return &evidenceReadFailure{message: message, cause: cause, closed: c.IsClosed()}
+	}
 	tx, e := c.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if e != nil {
-		return nil, errors.New("cannot begin read-only evidence transaction")
+		return nil, failed("cannot begin read-only evidence transaction", e)
 	}
 	defer tx.Rollback(ctx)
 	rows, e := tx.Query(ctx, "SELECT to_jsonb(facts) FROM ("+query+") AS facts", args...)
 	if e != nil {
-		return nil, errors.New("read-only evidence query failed: " + source)
+		return nil, failed("read-only evidence query failed: "+source, e)
 	}
 	defer rows.Close()
 	out := []object{}
@@ -67,8 +75,8 @@ func (d *driver) queryRows(parent context.Context, owner, source, query string, 
 		decode(b, &v)
 		out = append(out, v)
 	}
-	if rows.Err() != nil {
-		return nil, errors.New("evidence read failed: " + source)
+	if err := rows.Err(); err != nil {
+		return nil, failed("evidence read failed: "+source, err)
 	}
 	return out, nil
 }

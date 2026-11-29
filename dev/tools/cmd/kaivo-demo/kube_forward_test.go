@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,7 +23,8 @@ func forwardTestDriver(t *testing.T) (*driver, *kubeEnvironment) {
 	d := &driver{ctx: t.Context(), demoEnvironment: k, active: &result{}, browsers: map[string]*browser{}}
 	k.trace = d.traceForward
 	k.launchForward = func(context.Context, string, string, []string) (*forward, error) {
-		return &forward{done: make(chan struct{})}, nil
+		done := make(chan struct{})
+		return &forward{done: done, signal: func(syscall.Signal) { close(done) }}, nil
 	}
 	k.startForwards()
 	return d, k
@@ -196,4 +200,80 @@ func TestNativeHTTPAndWaitSkipForwards(t *testing.T) {
 			t.Fatalf("requests %v, trace %v", paths, d.active.Requests)
 		}
 	})
+}
+
+type countedIdleTransport struct {
+	startWebhook
+	closes int
+}
+
+func (tr *countedIdleTransport) CloseIdleConnections() { tr.closes++ }
+
+func TestForwardRecoveryIdleConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, k := forwardTestDriver(t)
+		saved := localHTTP
+		tr := &countedIdleTransport{startWebhook: func(*http.Request) (*http.Response, error) {
+			return forwardResponse(200, ""), nil
+		}}
+		localHTTP = &http.Client{Transport: tr}
+		t.Cleanup(func() { localHTTP = saved })
+		send := func(browser string, closes int) {
+			d.browser(browser).http("GET", "/", "/", "", nil, nil)
+			if tr.closes != closes {
+				t.Fatalf("%s request: closed the idle pool %d times, want %d", browser, tr.closes, closes)
+			}
+		}
+		send("merchant", 0)
+		send("seller", 0)
+		time.Sleep(29 * time.Second)
+		send("seller", 0)
+		time.Sleep(time.Second)
+		send("merchant", 1)
+		send("seller", 1)
+		close(k.forwards["backend"].current.done)
+		send("seller", 2)
+	})
+}
+
+func TestForwardRecoveryReplacesKubectl(t *testing.T) {
+	k := fakeKube(t)
+	defer k.closeForwards()
+	for _, base := range forwardTestBlocks(t) {
+		k.base = base
+		mappings := []string{fmt.Sprintf("%d:8080", base)}
+		old, err := k.forward(k.ctx, "business", "backend", mappings)
+		if err != nil {
+			if forwardBindConflict(t, k, err.Error()) {
+				continue
+			}
+			t.Fatal(err)
+		}
+		f := &serviceForward{ns: "business", mappings: mappings, current: old}
+		k.forwards["backend"] = f
+		launch, cancel := context.WithTimeout(k.ctx, 5*time.Second)
+		err = k.restartForward(launch, "backend")
+		cancel() // The new process belongs to k.ctx.
+		if err != nil {
+			if forwardBindConflict(t, k, err.Error()) {
+				k.closeForwards()
+				continue
+			}
+			t.Fatal(err)
+		}
+		if !old.exited() || f.current == old || f.current.exited() {
+			t.Fatal("replacement did not reap the old process and install a live one")
+		}
+		c, err := net.DialTimeout("tcp", k.local(0), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		k.closeForwards()
+		if !f.current.exited() {
+			t.Fatal("replacement survived teardown")
+		}
+		return
+	}
+	t.Fatal("port conflicts in every candidate block")
 }

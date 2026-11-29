@@ -6,21 +6,21 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os/exec"
 	"strings"
 	"syscall"
 	"time"
 )
 
 type forward struct {
-	cmd  *exec.Cmd
-	done chan struct{}
+	signal func(syscall.Signal)
+	done   chan struct{}
 }
 
 type serviceForward struct {
-	ns       string
-	mappings []string
-	current  *forward
+	ns        string
+	mappings  []string
+	current   *forward
+	replacing bool // Preserve the reason across failed launch attempts.
 }
 
 func (f *forward) exited() bool {
@@ -37,13 +37,28 @@ func (k *kubeEnvironment) ensureForward(ctx context.Context, service string) (bo
 	if f == nil || !f.current.exited() {
 		return false, nil
 	}
+	return true, k.restartForward(ctx, service)
+}
+
+// A failed launch leaves current pointing at a process that has already exited.
+func (k *kubeEnvironment) restartForward(ctx context.Context, service string) error {
+	f := k.forwards[service]
+	if !f.current.exited() {
+		f.replacing = true
+		f.current.close()
+	}
 	current, err := k.launchForward(ctx, f.ns, service, f.mappings)
 	if err != nil {
-		return false, err
+		return err
 	}
 	f.current = current
-	k.trace("Restarted port-forward for " + service)
-	return true, nil
+	if f.replacing {
+		k.trace("Replaced unresponsive port-forward for " + service)
+		f.replacing = false
+	} else {
+		k.trace("Restarted port-forward for " + service)
+	}
+	return nil
 }
 
 func (k *kubeEnvironment) startForwards() {
@@ -62,7 +77,7 @@ func (k *kubeEnvironment) startForwards() {
 		ns := k.namespaces[s.domain]
 		current, err := k.launchForward(k.ctx, ns, s.service, s.mappings)
 		check(err)
-		k.forwards[s.service] = &serviceForward{ns, s.mappings, current}
+		k.forwards[s.service] = &serviceForward{ns: ns, mappings: s.mappings, current: current}
 		for _, mapping := range s.mappings {
 			port, _, _ := strings.Cut(mapping, ":")
 			k.serviceByAddress[net.JoinHostPort("127.0.0.1", port)] = s.service
@@ -74,6 +89,9 @@ func (k *kubeEnvironment) startForwards() {
 }
 
 func (k *kubeEnvironment) forward(parent context.Context, ns, service string, mappings []string) (*forward, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
 	for _, mapping := range mappings {
 		local, _, _ := strings.Cut(mapping, ":")
 		// After a forward exits, a VM wrapper (such as Lima) releases the host
@@ -109,7 +127,7 @@ func (k *kubeEnvironment) forward(parent context.Context, ns, service string, ma
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("could not start port-forward for %s", service)
 	}
-	f := &forward{cmd, make(chan struct{})}
+	f := &forward{done: make(chan struct{}), signal: func(sig syscall.Signal) { syscall.Kill(-cmd.Process.Pid, sig) }}
 	ready := make(chan struct{})
 	go func() {
 		pending := map[string]bool{}
@@ -144,7 +162,8 @@ func (k *kubeEnvironment) forward(parent context.Context, ns, service string, ma
 		local, _, _ := strings.Cut(mapping, ":")
 		addr := net.JoinHostPort("127.0.0.1", local)
 		for {
-			c, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+			dialer := net.Dialer{Timeout: 250 * time.Millisecond}
+			c, err := dialer.DialContext(ctx, "tcp", addr)
 			if err == nil {
 				c.Close()
 				break
@@ -166,11 +185,11 @@ func (f *forward) close() {
 	if f.exited() {
 		return
 	}
-	syscall.Kill(-f.cmd.Process.Pid, syscall.SIGTERM)
+	f.signal(syscall.SIGTERM)
 	select {
 	case <-f.done:
 	case <-time.After(2 * time.Second):
-		syscall.Kill(-f.cmd.Process.Pid, syscall.SIGKILL)
+		f.signal(syscall.SIGKILL)
 		<-f.done
 	}
 }
@@ -181,5 +200,6 @@ func (k *kubeEnvironment) closeForwards() {
 	}
 	clear(k.forwards)
 	clear(k.serviceByAddress)
+	clear(k.lastUse)
 	k.lastBackend = time.Time{}
 }

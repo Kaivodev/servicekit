@@ -61,24 +61,34 @@ func (k *kubeEnvironment) readPoolFile(file string) []byte {
 }
 
 func (b *browser) sendEPay(req *http.Request, path, host string) (int, []byte, http.Header) {
-	usingPoolDefault := host == "" && b.d.pool.api != ""
-	if usingPoolDefault {
-		host = b.d.pool.api
+	poolHost := ""
+	if host == "" {
+		poolHost = b.d.pool.api
+		host = poolHost
 	}
+	res, err := b.doEPay(req, host)
+	code, body, headers := b.response(req, path, res, err)
+	checkEPayPool(poolHost, code, headers)
+	return code, body, headers
+}
+
+func (b *browser) doEPay(req *http.Request, host string) (*http.Response, error) {
 	if host != "" {
 		req.Host = host
 	}
-	code, body, headers := b.sendWithHeaders(req, path)
-	// Later admin API changes (including draining, disabling and exclusive
-	// assignments) live in backend's database. Replaying an order on another
-	// host after a rotation hint could repeat an already accepted request.
-	if usingPoolDefault {
-		if headers.Get("Kaivo-API-Base") != "" {
-			stop("EPay host %s returned Kaivo-API-Base (HTTP %d). Check the current ingress assignment and order outcome before retrying", host, code)
-		}
-		if code == http.StatusMisdirectedRequest {
-			stop("EPay host %s returned HTTP 421. Check the current ingress state and merchant assignment", host)
-		}
+	return b.d.doHTTP(localHTTP, req)
+}
+
+// Backend owns the current ingress assignment. Stop on a rotation hint even
+// when the response body is incomplete and the create could otherwise be retried.
+func checkEPayPool(host string, code int, headers http.Header) {
+	if host == "" {
+		return
 	}
-	return code, body, headers
+	if headers.Get("Kaivo-API-Base") != "" {
+		stop("EPay host %s returned Kaivo-API-Base (HTTP %d). Check the current ingress assignment and order outcome before retrying", host, code)
+	}
+	if code == http.StatusMisdirectedRequest {
+		stop("EPay host %s returned HTTP 421. Check the current ingress state and merchant assignment", host)
+	}
 }

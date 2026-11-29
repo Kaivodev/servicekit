@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -44,6 +45,8 @@ type kubeEnvironment struct {
 	launchForward    func(context.Context, string, string, []string) (*forward, error)
 	trace            func(string)
 	lastBackend      time.Time
+	lastUse          map[string]time.Time
+	readEvidence     func(context.Context, *pgx.ConnConfig, string, string, ...any) ([]object, error)
 	// Within one invocation all consumers use the same owner secret and forwarding endpoint.
 	databases map[string]*pgx.ConnConfig
 	configs   map[string]map[string]string
@@ -60,6 +63,8 @@ func newKubeEnvironment(ctx context.Context, dir string, trace func(string)) *ku
 		namespaces:       map[string]string{},
 		forwards:         map[string]*serviceForward{},
 		serviceByAddress: map[string]string{},
+		lastUse:          map[string]time.Time{},
+		readEvidence:     readForwardedEvidence,
 		databases:        map[string]*pgx.ConnConfig{},
 		configs:          map[string]map[string]string{},
 		materials:        map[string][]byte{},
@@ -119,20 +124,48 @@ func (k *kubeEnvironment) kubectl(stdin []byte, ns, verb string, args ...string)
 	return out
 }
 func (k *kubeEnvironment) data(ns, kind, name string) map[string]string {
-	var v struct{ Data map[string]string }
-	out := k.kubectl(nil, ns, "get", kind, name, "-o", "json")
-	require(json.Unmarshal(out, &v) == nil && v.Data != nil, "invalid "+kind+" "+name)
-	return v.Data
+	m, err := k.getData(k.ctx, ns, kind, name)
+	check(err)
+	return m
 }
-func (k *kubeEnvironment) field(ns, kind, name, key string) []byte {
-	value, ok := k.data(ns, kind, name)[key]
-	require(ok && value != "", "missing "+name+"/"+key)
-	if kind == "secret" {
-		b, e := base64.StdEncoding.Strict().DecodeString(value)
-		require(e == nil, "invalid Secret field "+name+"/"+key)
-		return b
+
+var errKubectlGet = errors.New("kubectl get failed")
+
+func (k *kubeEnvironment) getData(ctx context.Context, ns, kind, name string) (map[string]string, error) {
+	var v struct{ Data map[string]string }
+	out, err := k.invoke(ctx, nil, "-n", ns, "get", kind, name, "-o", "json")
+	if err != nil {
+		return nil, fmt.Errorf("%w in %s", errKubectlGet, ns)
 	}
-	return []byte(value)
+	if json.Unmarshal(out, &v) != nil || v.Data == nil {
+		return nil, errors.New("invalid " + kind + " " + name)
+	}
+	return v.Data, nil
+}
+
+func (k *kubeEnvironment) field(ns, kind, name, key string) []byte {
+	value, err := k.getField(k.ctx, ns, kind, name, key)
+	check(err)
+	return value
+}
+
+func (k *kubeEnvironment) getField(ctx context.Context, ns, kind, name, key string) ([]byte, error) {
+	m, err := k.getData(ctx, ns, kind, name)
+	if err != nil {
+		return nil, err
+	}
+	value := m[key]
+	if value == "" {
+		return nil, errors.New("missing " + name + "/" + key)
+	}
+	if kind == "secret" {
+		b, err := base64.StdEncoding.Strict().DecodeString(value)
+		if err != nil {
+			return nil, errors.New("invalid Secret field " + name + "/" + key)
+		}
+		return b, nil
+	}
+	return []byte(value), nil
 }
 func (k *kubeEnvironment) domain(service string) string {
 	switch service {
@@ -208,16 +241,29 @@ func (k *kubeEnvironment) database(owner string) *pgx.ConnConfig {
 	domain := k.domain(owner)
 	_, err := k.ensureForward(k.ctx, domain+"-pg-rw")
 	check(err)
+	cfg, err := k.databaseConfig(k.ctx, domain, owner)
+	check(err)
+	return cfg
+}
+
+func (k *kubeEnvironment) databaseConfig(ctx context.Context, domain, owner string) (*pgx.ConnConfig, error) {
 	if cfg := k.databases[owner]; cfg != nil {
-		return cfg.Copy()
+		return cfg.Copy(), nil
 	}
-	raw := k.field(k.namespaces[domain], "secret", "pg-"+owner, "uri")
+	raw, err := k.getField(ctx, k.namespaces[domain], "secret", "pg-"+owner, "uri")
+	if err != nil {
+		return nil, err
+	}
 	u, e := url.Parse(string(raw))
-	require(e == nil && (u.Scheme == "postgresql" || u.Scheme == "postgres") && u.User != nil && u.User.Username() == owner && u.Path == "/aipay_"+owner, "invalid pg-"+owner+" owner URI")
+	if e != nil || (u.Scheme != "postgresql" && u.Scheme != "postgres") || u.User == nil || u.User.Username() != owner || u.Path != "/aipay_"+owner {
+		return nil, errors.New("invalid pg-" + owner + " owner URI")
+	}
 	// Preserve the TLS server name from the Secret while dialing only the
 	// loopback port. pgx may also construct fallbacks for sslmode=prefer.
 	cfg, e := pgx.ParseConfig(string(raw))
-	require(e == nil, "invalid "+owner+" evidence connection")
+	if e != nil {
+		return nil, errors.New("invalid " + owner + " evidence connection")
+	}
 	offset := map[string]int{"business": 5, "ledger": 6, "reconciliation": 7}[domain]
 	cfg.Host, cfg.Port = "127.0.0.1", uint16(k.base+offset)
 	for _, f := range cfg.Fallbacks {
@@ -225,7 +271,7 @@ func (k *kubeEnvironment) database(owner string) *pgx.ConnConfig {
 	}
 	cfg.RuntimeParams["default_transaction_read_only"] = "on"
 	k.databases[owner] = cfg
-	return cfg.Copy()
+	return cfg.Copy(), nil
 }
 func (k *kubeEnvironment) callbackCIDRs() []string {
 	// The callback originates from the simulator Pod, not its ClusterIP.
@@ -252,17 +298,30 @@ func (k *kubeEnvironment) callbackCIDRs() []string {
 func (k *kubeEnvironment) doHTTP(client *http.Client, req *http.Request) (*http.Response, error) {
 	service := k.serviceByAddress[req.URL.Host]
 	restarted, err := k.ensureForward(req.Context(), service)
-	if service == "backend" {
-		k.lastBackend = time.Now()
+	if service != "" {
+		stale := k.recordHTTPUse(service, req.URL.Host)
+		if restarted || stale {
+			localHTTP.CloseIdleConnections()
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	if restarted {
-		// A pooled connection can still point at the previous kubectl process.
-		localHTTP.CloseIdleConnections()
-	}
 	return client.Do(req)
+}
+
+// Retire idle connections halfway through the backend's 60s idle timeout so
+// a POST cannot race the server closing a pooled connection at that boundary.
+const forwardIdleLimit = 30 * time.Second
+
+func (k *kubeEnvironment) recordHTTPUse(service, address string) bool {
+	now := time.Now()
+	previous := k.lastUse[address]
+	k.lastUse[address] = now
+	if service == "backend" {
+		k.lastBackend = now
+	}
+	return !previous.IsZero() && now.Sub(previous) >= forwardIdleLimit
 }
 
 const backendKeepAliveInterval = 30 * time.Second

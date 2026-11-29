@@ -21,11 +21,11 @@ import (
 )
 
 func (d *driver) epay(version, path string, v url.Values) object {
-	code, r := d.signedEPay(version, path, v)
+	code, r := d.exchangeEPay(version, path, v, true)
 	if version == "v1" {
 		require(code == 200 && num(r, "code") == 1, fmt.Sprintf("%s HTTP %d EPay code %v", path, code, r["code"]))
 	} else {
-		pending := path == "/api/pay/close" && num(r, "code") == -1 && r["msg"] == "结果待确认"
+		pending := path == "/api/pay/close" && num(r, "code") == -1 && r["msg"] == epayPendingMessage
 		if pending {
 			d.trace("EPay signed pending result; await owner evidence")
 		}
@@ -57,11 +57,26 @@ func (d *driver) signEPay(version string, v url.Values) {
 	}
 }
 
+const epayPendingMessage = "结果待确认"
+
 func (d *driver) signedEPay(version, path string, v url.Values) (int, object) {
+	return d.exchangeEPay(version, path, v, false)
+}
+
+func (d *driver) exchangeEPay(version, path string, v url.Values, awaitPending bool) (int, object) {
+	if k, ok := d.demoEnvironment.(*kubeEnvironment); ok && (path == "/api/pay/create" || path == "/mapi.php") && v.Get("out_trade_no") != "" {
+		if b := d.browser("merchant"); k.serviceByAddress[b.addr] == "backend" {
+			return k.createEPay(b, version, path, v, awaitPending)
+		}
+	}
 	d.signEPay(version, v)
 	b := d.browser("merchant")
 	req := b.request("POST", path, "application/x-www-form-urlencoded", form(v), nil)
 	code, body, _ := b.sendEPay(req, path, "")
+	return code, d.epayReply(version, path, code, body)
+}
+
+func (d *driver) epayReply(version, path string, code int, body []byte) object {
 	var r object
 	decode(body, &r)
 	if version == "v2" {
@@ -74,7 +89,7 @@ func (d *driver) signedEPay(version, path string, v url.Values) (int, object) {
 		}
 		d.verifyPlatformSignature(f)
 	}
-	return code, r
+	return r
 }
 
 func (d *driver) verifyPlatformSignature(f url.Values) {

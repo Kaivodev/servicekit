@@ -146,9 +146,20 @@ func (b *browser) response(req *http.Request, label string, res *http.Response, 
 	if e != nil {
 		stop("%s %s transport failed", req.Method, label)
 	}
+	out, err := b.readResponse(req, label, res)
+	if _, kube := b.d.demoEnvironment.(*kubeEnvironment); kube && err != nil {
+		stop("%s %s transport failed (%s)", req.Method, label, transportClass(err))
+	}
+	check(err)
+	return res.StatusCode, out, res.Header
+}
+
+func (b *browser) readResponse(req *http.Request, label string, res *http.Response) ([]byte, error) {
 	defer res.Body.Close()
-	out, e := io.ReadAll(io.LimitReader(res.Body, 20<<20))
-	check(e)
+	out, err := io.ReadAll(io.LimitReader(res.Body, 20<<20))
+	if err != nil {
+		return nil, err
+	}
 	for _, c := range res.Cookies() {
 		require(strings.HasPrefix(c.Name, "__Host-") && c.Secure && c.Path == "/" && c.Domain == "", "unexpected browser cookie scope")
 		if c.MaxAge < 0 || c.Value == "" {
@@ -161,7 +172,7 @@ func (b *browser) response(req *http.Request, label string, res *http.Response, 
 		b.d.put("cookies/"+b.name, b.cookies)
 	}
 	b.d.trace(fmt.Sprintf("%s %s → HTTP %d · request %s", req.Method, label, res.StatusCode, res.Header.Get("X-Request-ID")))
-	return res.StatusCode, out, res.Header
+	return out, nil
 }
 func (b *browser) api(method, path, key string, body object) object {
 	return b.apiGrant(method, path, key, body, "")
