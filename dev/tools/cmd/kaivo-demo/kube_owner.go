@@ -110,9 +110,13 @@ func ownerPod(deployment object, ns, name, service, dbvar, dir string, args []st
 	labels := object{"app.kubernetes.io/name": adminLabel(service)}
 	meta := object{"name": name, "namespace": ns, "labels": labels}
 	containers, _ := spec["containers"].([]any)
-	require(len(containers) == 1, "expected a single owner service container")
+	containers = slices.DeleteFunc(containers, func(v any) bool { return obj(v)["name"] != service })
+	require(len(containers) == 1, "owner Deployment must contain exactly one container named "+service)
+	spec["containers"] = containers
+	if init, ok := spec["initContainers"].([]any); ok {
+		spec["initContainers"] = slices.DeleteFunc(init, func(v any) bool { return obj(v)["restartPolicy"] == "Always" })
+	}
 	c := obj(containers[0])
-	require(c["name"] == service, "owner Deployment container differs from service")
 	for _, key := range []string{"ports", "startupProbe", "readinessProbe", "livenessProbe", "lifecycle"} {
 		delete(c, key)
 	}

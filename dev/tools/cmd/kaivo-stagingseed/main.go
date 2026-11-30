@@ -67,7 +67,7 @@ var (
 type metadata struct {
 	Name            string            `json:"name"`
 	Namespace       string            `json:"namespace"`
-	Labels          map[string]string `json:"labels"`
+	Labels          map[string]string `json:"labels,omitempty"`
 	ResourceVersion string            `json:"resourceVersion,omitempty"`
 }
 
@@ -210,15 +210,26 @@ func run(args []string, out io.Writer, now time.Time) error {
 	if len(args) == 2 && args[0] == "kms-export" {
 		return exportKMS(context.Background(), args[1], out)
 	}
+	if slices.Equal(args, []string{"coverage"}) || slices.Equal(args, []string{"coverage", "apply"}) {
+		return coverage(out, now, len(args) == 2, serviceAccountDir)
+	}
 	marketOnly := slices.Equal(args, []string{"market"})
 	if !marketOnly && len(args) != 0 {
-		return errors.New("usage: kaivo-stagingseed [market | kms-export <service>]")
+		return errors.New("usage: kaivo-stagingseed [market | coverage [apply] | kms-export <service>]")
 	}
 	command := strings.Fields(os.Getenv("KUBECTL"))
 	if len(command) == 0 {
 		command = []string{"kubectl"}
 	}
 	ids := allObjects
+	var profile seedProfile
+	if !marketOnly {
+		var err error
+		profile, err = bootstrapProfile()
+		if err != nil {
+			return err
+		}
+	}
 	var kms *kmsMaterials
 	if marketOnly {
 		ids = marketObjects
@@ -238,7 +249,7 @@ func run(args []string, out io.Writer, now time.Time) error {
 		if err := seedKeys(existing, result, kms); err != nil {
 			return err
 		}
-		if err := seedInputs(existing, result, now); err != nil {
+		if err := seedInputs(existing, result, now, profile); err != nil {
 			return err
 		}
 		if kms != nil {

@@ -219,6 +219,9 @@ func serveKubeFixturesWithListeners(ctx context.Context, dir, localMerchant stri
 	ns := setting("AIPAY_DEMO_NS_SIM", "kaivo-sim")
 	require(dnsLabel.MatchString(ns), "invalid simulator namespace")
 	f := &fixtures{dir: dir, dialMerchant: net.DialTimeout, host: fixtureService + "." + ns + ".svc.cluster.local:8082"}
+	if origin := kubeOrigin(notifyOriginKey, ""); origin != "" {
+		_, f.notifyHost, _ = strings.Cut(origin, "://")
+	}
 	upstream, err := strconv.ParseBool(setting("AIPAY_TELEGRAM_UPSTREAM_ENABLED", "true"))
 	require(err == nil, "AIPAY_TELEGRAM_UPSTREAM_ENABLED must be a boolean")
 	if path := os.Getenv("AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE"); path != "" && upstream {

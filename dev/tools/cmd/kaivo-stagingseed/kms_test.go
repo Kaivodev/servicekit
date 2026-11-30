@@ -314,6 +314,7 @@ func jobOutput(t *testing.T, svc string) string {
 }
 
 func TestKMSExport(t *testing.T) {
+	t.Setenv("KAIVO_STAGING_PROFILE", "unused-by-kms-export")
 	t.Run("original three services", func(t *testing.T) { checkKMSExports(t, testSpec()) })
 	t.Run("with business keys", func(t *testing.T) { checkKMSExports(t, businessTestSpec()) })
 }

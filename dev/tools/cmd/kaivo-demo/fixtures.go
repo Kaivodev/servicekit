@@ -105,7 +105,7 @@ type fixtures struct {
 	dir, token, webhook            string
 	upstreamToken, upstreamWebhook string
 	mu                             sync.Mutex
-	host                           string
+	host, notifyHost               string
 	dialMerchant                   func(string, string, time.Duration) (net.Conn, error)
 	config                         syncatomic.Pointer[fixtureConfig]
 }
@@ -335,7 +335,7 @@ func (f *fixtures) notify(w http.ResponseWriter, r *http.Request) {
 	if host == "" {
 		host = "localhost:9082"
 	}
-	if r.Method != "POST" || r.URL.Path != "/notify" || r.URL.RawQuery != "" || r.Host != host {
+	if r.Method != "POST" || r.URL.Path != "/notify" || r.URL.RawQuery != "" || (r.Host != host && (f.notifyHost == "" || r.Host != f.notifyHost)) {
 		http.NotFound(w, r)
 		return
 	}

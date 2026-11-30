@@ -116,6 +116,8 @@ type driver struct {
 	ctx context.Context
 	demoEnvironment
 	root, repo, dir, scope string
+	selection              string
+	validity               time.Duration
 	origins                portalOrigins
 	output                 string
 	liveEPay               bool
@@ -350,7 +352,7 @@ func pollUntil(pause func(time.Duration), limit time.Duration, f func() bool) bo
 	}
 }
 func driverAt(root, repo, scope, dir string) *driver {
-	d := &driver{ctx: context.Background(), root: root, repo: repo, dir: dir, scope: scope, data: map[string]json.RawMessage{}, browsers: map[string]*browser{}, history: report{Scenario: scope, Started: time.Now().UTC().Format(time.RFC3339), Logs: filepath.Join(root, "logs")}}
+	d := &driver{selection: allChannels, validity: defaultValidity, ctx: context.Background(), root: root, repo: repo, dir: dir, scope: scope, data: map[string]json.RawMessage{}, browsers: map[string]*browser{}, history: report{Scenario: scope, Started: time.Now().UTC().Format(time.RFC3339), Logs: filepath.Join(root, "logs")}}
 	// Automatic-refund checkpoints contain different orders, approvals and balance
 	// baselines. Retain them and the shared setup while starting a manual sample.
 	switch scope {

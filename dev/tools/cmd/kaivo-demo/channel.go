@@ -123,9 +123,13 @@ func (spec channelSpec) witnessSource(code string, creds map[string]string, conf
 }
 
 func (d *driver) channels() {
+	if k, ok := d.demoEnvironment.(*kubeEnvironment); ok {
+		k.checkCashierOrigin()
+	}
 	d.login("operations")
-	d.setupChannel(md5Channel)
-	d.setupChannel(epayChannel)
+	for _, code := range d.selectedChannels() {
+		d.setupChannel(code)
+	}
 }
 
 func (d *driver) setupChannel(variant string) {
@@ -312,7 +316,7 @@ func (d *driver) setupChannel(variant string) {
 			require(b64.EncodeToString(sum[:]) == d.required(key("trade-digest")), "EPay witness differs from sealed trade credential")
 		}
 		kid := d.key(key("attestation"))
-		d.registry("attestations", kid, object{"id": kid, "channel_id": ch, "channel_code": code, "credentials_sha256": fmt.Sprintf("%x", sum), "valid_until": time.Now().Add(7 * 24 * time.Hour).UTC().Truncate(time.Second), "source": source, "witness": "demo-verification-witness"})
+		d.registry("attestations", kid, object{"id": kid, "channel_id": ch, "channel_code": code, "credentials_sha256": fmt.Sprintf("%x", sum), "valid_until": time.Now().Add(d.validity).UTC().Truncate(time.Second), "source": source, "witness": "demo-verification-witness"})
 		r := op.write(key("seal"), "/verification/credentials", func() object { return object{"channel_account_id": ch, "credentials_json": b64.EncodeToString(b)} })
 		d.put(key("query-digest"), verifiedCredentialDigest(r, b))
 		d.put(key("query-ref"), str(r, "credentials_ref"))

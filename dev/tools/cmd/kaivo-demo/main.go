@@ -22,6 +22,8 @@ func executeContext(ctx context.Context, args []string) (err error) {
 			panic(v)
 		}
 	}()
+	mode := setting("AIPAY_DEMO_TARGET", "native")
+	checkTargetSettings(mode == "k8s", len(args) > 0 && args[0] == "serve-k8s")
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve-k8s":
@@ -54,7 +56,6 @@ func executeContext(ctx context.Context, args []string) (err error) {
 		adoptLegacyBots(env.owner)
 		return nil
 	}
-	mode := setting("AIPAY_DEMO_TARGET", "native")
 	require(mode == "native" || mode == "k8s", "unknown AIPAY_DEMO_TARGET")
 	var invitation invitationRequest
 	if action == "invite" {
@@ -108,6 +109,16 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	d := driverAt(root, repo, scope, dir)
 	d.ctx = ctx
 	d.output = output
+	var kube *kubeEnvironment
+	if mode == "k8s" {
+		kube = newKubeEnvironment(ctx, dir, d.traceForward)
+		d.demoEnvironment = kube
+		defer kube.closeForwards()
+		d.history.Logs = "kubectl logs (in each service's namespace)"
+	}
+	if action == "setup" || action == "run" {
+		d.pinSettings(action, target)
+	}
 	d.liveEPay = target == livePhase && (action == "run" || action == "setup") || scope == liveOffPhase
 	if d.liveEPay {
 		d.trimSavedLiveLinks()
@@ -119,13 +130,6 @@ func executeContext(ctx context.Context, args []string) (err error) {
 				d.checkLivePrerequisites(action)
 			}
 		})
-	}
-	var kube *kubeEnvironment
-	if mode == "k8s" {
-		kube = newKubeEnvironment(ctx, dir, d.traceForward)
-		d.demoEnvironment = kube
-		defer kube.closeForwards()
-		d.history.Logs = "kubectl logs (in each service's namespace)"
 	}
 	startForwards := func() {
 		if kube != nil && len(kube.forwards) == 0 {

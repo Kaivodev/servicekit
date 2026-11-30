@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +19,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Kaivodev/servicekit/devcert"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -285,4 +289,58 @@ func TestForwardRecoveryEvidencePartialRows(t *testing.T) {
 			t.Fatalf("reads %d, rows %v, error %v", reads.Load(), rows, err)
 		}
 	})
+}
+
+func TestDatabaseConfigUsesCNPGCAAndURIHostname(t *testing.T) {
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	rightCA := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	other := filepath.Join(t.TempDir(), "certs")
+	if err := devcert.Generate(other, "demo.test", []string{"ledger"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, host string
+		ca         []byte
+		ok         bool
+	}{
+		{"correct CA and name", "example.com", rightCA, true}, {"wrong CA", "example.com", file(filepath.Join(other, "ca.crt")), false},
+		{"wrong name", "mismatch.beta.test", rightCA, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := fakeKube(t)
+			k.base = server.Listener.Addr().(*net.TCPAddr).Port - 6
+			t.Setenv("DEMO_TEST_VALUE", "postgresql://ledger:secret-sentinel@"+tc.host+"/aipay_ledger?sslmode=verify-full&sslrootcert=/pod/only/ca.crt")
+			path := filepath.Join(k.dir, "kaivo-ledger_ledger-pg-ca.json")
+			check(atomic(path, encoded(object{"data": object{"ca.crt": base64.StdEncoding.EncodeToString(tc.ca)}})))
+			cfg, err := k.databaseConfig(t.Context(), "ledger", "ledger")
+			if err != nil || cfg.Host != "127.0.0.1" || len(cfg.Fallbacks) != 0 || cfg.TLSConfig == nil ||
+				cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != tc.host || cfg.RuntimeParams["default_transaction_read_only"] != "on" {
+				t.Fatal("invalid forwarded TLS config", err)
+			}
+			conn, err := tls.Dial("tcp", net.JoinHostPort(cfg.Host, fmt.Sprint(cfg.Port)), cfg.TLSConfig)
+			if conn != nil {
+				conn.Close()
+			}
+			if (err == nil) != tc.ok || err != nil && !certificateFailure(err) {
+				t.Fatal("unexpected certificate verification result", err)
+			}
+		})
+	}
+	t.Run("verify-ca without sslrootcert", func(t *testing.T) {
+		k := fakeKube(t)
+		t.Setenv("DEMO_TEST_VALUE", "postgres://ledger@ledger.test/aipay_ledger?sslmode=verify-ca")
+		cfg, err := k.databaseConfig(t.Context(), "ledger", "ledger")
+		if err != nil || cfg.TLSConfig == nil || cfg.TLSConfig.VerifyPeerCertificate == nil {
+			t.Fatal("expected pgx verify-ca configuration", err)
+		}
+	})
+	for _, query := range []string{"sslmode=verify-ca&sslrootcert=/pod/file", "sslmode=verify-full&sslrootcert=/pod/file"} {
+		k := fakeKube(t)
+		t.Setenv("DEMO_TEST_VALUE", "postgres://ledger:secret-sentinel@ledger.test/aipay_ledger?"+query)
+		_, err := k.databaseConfig(t.Context(), "ledger", "ledger")
+		if err == nil || strings.Contains(err.Error(), "sentinel") || strings.Contains(query, "verify-ca") && !strings.Contains(err.Error(), "use verify-full") {
+			t.Fatal("verify-ca or missing CA accepted")
+		}
+	}
 }

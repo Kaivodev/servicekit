@@ -144,7 +144,11 @@ func pluginCommand(dir string, env []string, bin string, args ...string) []byte 
 
 func (d *driver) packages() {
 	d.requireGateways()
-	d.buildGatewayPackages(os.Getenv("KAIVO_DEMO_PLUGIN_PACKAGES"), "", md5Channel, md5Channel+"_verify", epayChannel, epayChannel+"_verify")
+	var codes []string
+	for _, channel := range d.selectedChannels() {
+		codes = append(codes, channel, channel+"_verify")
+	}
+	d.buildGatewayPackages(os.Getenv("KAIVO_DEMO_PLUGIN_PACKAGES"), "", codes...)
 }
 
 func packageKey(code, ref string) string {

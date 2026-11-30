@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -47,6 +49,11 @@ type kubeEnvironment struct {
 	lastBackend      time.Time
 	lastUse          map[string]time.Time
 	readEvidence     func(context.Context, *pgx.ConnConfig, string, string, ...any) ([]object, error)
+
+	gateway, cashier, notify            string
+	cashierConfigured, backendApprovers bool
+	callbackRanges                      []string
+
 	// Within one invocation all consumers use the same owner secret and forwarding endpoint.
 	databases map[string]*pgx.ConnConfig
 	configs   map[string]map[string]string
@@ -84,6 +91,18 @@ func newKubeEnvironment(ctx context.Context, dir string, trace func(string)) *ku
 		require(len(name) <= 63 && dnsLabel.MatchString(name), "invalid namespace for "+domain)
 		k.namespaces[domain] = name
 	}
+	suffix := "." + k.namespaces["sim"] + ".svc.cluster.local"
+	k.gateway = kubeOrigin(upstreamOriginKey, "http://upstream-sim"+suffix+":9080")
+	k.cashier = kubeOrigin(cashierOriginKey, "http://127.0.0.1:9080")
+	_, k.cashierConfigured = os.LookupEnv(cashierOriginKey)
+	k.notify = kubeOrigin(notifyOriginKey, "http://"+fixtureService+suffix+":8082")
+	if raw, ok := os.LookupEnv(callbackCIDRsKey); ok {
+		k.callbackRanges = callbackPrefixes(raw)
+	}
+	if value, ok := os.LookupEnv(backendApproversKey); ok {
+		require(value == "true" || value == "false", backendApproversKey+" must be true or false")
+		k.backendApprovers = value == "true"
+	}
 	return k
 }
 func (*kubeEnvironment) native() bool { return false }
@@ -103,8 +122,7 @@ func (k *kubeEnvironment) local(offset int) string {
 }
 func (k *kubeEnvironment) addresses() endpoints {
 	sim := fmt.Sprintf("http://127.0.0.1:%d", k.simPort)
-	suffix := "." + k.namespaces["sim"] + ".svc.cluster.local"
-	return endpoints{k.local(0), k.local(1), k.local(2), sim, "http://upstream-sim" + suffix + ":9080", "http://127.0.0.1:9080", "http://" + fixtureService + suffix + ":8082"}
+	return endpoints{k.local(0), k.local(1), k.local(2), sim, k.gateway, k.cashier, k.notify}
 }
 func (k *kubeEnvironment) bin(ctx context.Context, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, k.command[0], append(slices.Clone(k.command[1:]), args...)...)
@@ -260,9 +278,40 @@ func (k *kubeEnvironment) databaseConfig(ctx context.Context, domain, owner stri
 	}
 	// Preserve the TLS server name from the Secret while dialing only the
 	// loopback port. pgx may also construct fallbacks for sslmode=prefer.
+	q, e := url.ParseQuery(u.RawQuery)
+	var roots *x509.CertPool
+	if q.Has("sslrootcert") {
+		if e != nil || len(q["sslmode"]) > 1 || q.Get("sslmode") == "verify-ca" {
+			return nil, errors.New("invalid " + owner + " evidence TLS settings (use verify-full for certificate verification)")
+		}
+		if u.Hostname() == "" {
+			return nil, errors.New("missing evidence TLS server name")
+		}
+		ca, err := k.getField(ctx, k.namespaces[domain], "secret", domain+"-pg-ca", "ca.crt")
+		if err != nil {
+			return nil, err
+		}
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(ca) {
+			return nil, errors.New("invalid " + domain + " database CA")
+		}
+		q.Del("sslrootcert")
+		q.Set("sslmode", "verify-full")
+		u.RawQuery = q.Encode()
+		raw = []byte(u.String())
+	}
 	cfg, e := pgx.ParseConfig(string(raw))
 	if e != nil {
 		return nil, errors.New("invalid " + owner + " evidence connection")
+	}
+	if roots != nil {
+		if cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify {
+			return nil, errors.New("invalid " + owner + " evidence TLS configuration")
+		}
+		cfg.TLSConfig.RootCAs = roots
+		cfg.TLSConfig.ServerName = u.Hostname()
+		cfg.TLSConfig.MinVersion = max(cfg.TLSConfig.MinVersion, tls.VersionTLS12)
+		cfg.Fallbacks = nil
 	}
 	offset := map[string]int{"business": 5, "ledger": 6, "reconciliation": 7}[domain]
 	cfg.Host, cfg.Port = "127.0.0.1", uint16(k.base+offset)
@@ -274,6 +323,9 @@ func (k *kubeEnvironment) databaseConfig(ctx context.Context, domain, owner stri
 	return cfg.Copy(), nil
 }
 func (k *kubeEnvironment) callbackCIDRs() []string {
+	if k.callbackRanges != nil {
+		return slices.Clone(k.callbackRanges)
+	}
 	// The callback originates from the simulator Pod, not its ClusterIP.
 	var pods struct {
 		Items []struct {
@@ -364,7 +416,24 @@ func (k *kubeEnvironment) touchBackend() {
 	}
 }
 
+func (k *kubeEnvironment) checkCashierOrigin() {
+	if strings.HasPrefix(k.gateway, "https://") {
+		require(strings.HasPrefix(k.cashier, "https://"), upstreamOriginKey+" with HTTPS requires an HTTPS "+cashierOriginKey)
+	} else if !k.cashierConfigured {
+		return
+	}
+	var cfg struct {
+		BaseURL string `json:"base_url"`
+	}
+	require(decodeJSON(k.input("inputs/upstream-sim/config.json"), &cfg) == nil && cfg.BaseURL == k.cashier,
+		"upstream-sim-private/config.json base_url must match "+cashierOriginKey)
+}
+
 func (k *kubeEnvironment) cashierClient() (*http.Client, string) {
+	if strings.HasPrefix(k.cashier, "https://") {
+		tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+		return &http.Client{Transport: tr, Timeout: localHTTP.Timeout, CheckRedirect: localHTTP.CheckRedirect}, ""
+	}
 	return localHTTP, net.JoinHostPort("127.0.0.1", strconv.Itoa(k.simPort))
 }
 
@@ -415,6 +484,9 @@ func (k *kubeEnvironment) syncMerchantKeys() {
 	token := k.field(k.namespaces["business"], "secret", "backend-private", "bot-token")
 	env := k.env("backend")
 	cfg := fixtureConfig{Webhook: env["AIPAY_TELEGRAM_WEBHOOK_URL"]}
+	if cfg.Webhook == "" {
+		cfg.Webhook = readPortalOrigins(env).merchant + "/telegram/webhook"
+	}
 	if upstreamEnabled(env) {
 		cfg.UpstreamWebhook = env["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_URL"]
 	}

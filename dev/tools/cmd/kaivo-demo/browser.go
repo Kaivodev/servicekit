@@ -36,7 +36,7 @@ func (d *driver) browser(name string) *browser {
 		b.prefix = "/api/v1/seller"
 	}
 	if name == "merchant" {
-		b.origin = "https://merchant.aipay.test"
+		b.origin = d.origins.merchant
 		b.addr = d.addresses().public
 		b.prefix = ""
 	}

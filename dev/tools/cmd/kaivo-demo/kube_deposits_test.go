@@ -91,7 +91,7 @@ func TestKubeSellerReviewMerge(t *testing.T) {
 	cm := object{"metadata": object{"resourceVersion": "1"}, "data": object{reviewsKey: "[]", "rate.json": "untouched"}}
 	path := filepath.Join(k.dir, "kaivo-business_payment-inputs.json")
 	check(atomic(path, encoded(cm)))
-	k.sellerReview(seller, owner, "seller@example.test")
+	k.sellerReview(seller, owner, "seller@example.test", 8760*time.Hour)
 	data := k.data("kaivo-business", "configmap", "payment-inputs")
 	var rows []object
 	decode([]byte(data[reviewsKey]), &rows)
@@ -101,17 +101,17 @@ func TestKubeSellerReviewMerge(t *testing.T) {
 		t.Fatal("review merge")
 	}
 	until, e := time.Parse(time.RFC3339, str(rows[1], "valid_until"))
-	if e != nil || !until.After(time.Now()) {
+	if delta := time.Until(until) - 8760*time.Hour; e != nil || delta > 0 || delta < -time.Minute {
 		t.Fatal("invalid review validity")
 	}
 	applied := file(path)
-	k.sellerReview(seller, owner, "seller@example.test")
+	k.sellerReview(seller, owner, "seller@example.test", 8760*time.Hour)
 	if string(applied) != string(file(path)) {
 		t.Fatal("retry rewrote valid review")
 	}
 	t.Setenv("TEST_STAGE_ENV", "production")
 	clear(k.configs)
-	if failureText(func() { k.sellerReview(seller, owner, "seller@example.test") }) == "" || !json.Valid(file(path)) {
+	if failureText(func() { k.sellerReview(seller, owner, "seller@example.test", 8760*time.Hour) }) == "" || !json.Valid(file(path)) {
 		t.Fatal("missing development guard")
 	}
 }

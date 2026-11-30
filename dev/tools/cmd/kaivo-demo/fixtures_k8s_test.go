@@ -105,7 +105,10 @@ func TestKubeFixtureProxy(t *testing.T) {
 
 func TestServeKubeFixtures(t *testing.T) {
 	t.Run("merchant only", func(t *testing.T) { exerciseKubeFixtures(t, false) })
-	t.Run("both bots", func(t *testing.T) { exerciseKubeFixtures(t, true) })
+	t.Run("both bots and a public notify origin", func(t *testing.T) {
+		t.Setenv(notifyOriginKey, "https://notify.beta.012100.xyz")
+		exerciseKubeFixtures(t, true)
+	})
 }
 
 func exerciseKubeFixtures(t *testing.T, upstream bool) {
@@ -228,6 +231,25 @@ func exerciseKubeFixtures(t *testing.T, upstream bool) {
 	}
 	v := url.Values{"pid": {"10001"}, "trade_no": {"txn"}, "out_trade_no": {"ord"}, "money": {"1.00"}, "trade_status": {"TRADE_SUCCESS"}, "sign_type": {"MD5"}}
 	v.Set("sign", v1Sign(v, key))
+	for _, tc := range []struct {
+		host     string
+		accepted bool
+	}{{"notify.beta.012100.xyz", upstream}, {"other.beta.012100.xyz", false}, {"notify.beta.012100.xyz:443", false}} {
+		req, err := http.NewRequest("POST", "http://"+listeners["0.0.0.0:8082"].Addr().String()+"/notify", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = tc.host
+		res, err := localHTTP.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if (res.StatusCode != 404) != tc.accepted {
+			t.Fatal("notify Host policy", tc.host, res.StatusCode)
+		}
+	}
+
 	req, e := http.NewRequest("POST", "http://"+host+"/notify", strings.NewReader(v.Encode()))
 	if e != nil {
 		t.Fatal(e)

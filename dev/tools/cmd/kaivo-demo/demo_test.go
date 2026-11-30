@@ -492,3 +492,131 @@ func TestProposalTimestampsCompareAsInstants(t *testing.T) {
 		t.Fatal("non-time strings must not compare as instants")
 	}
 }
+
+func TestPinnedSetupSettings(t *testing.T) {
+	const duration, channels = "AIPAY_DEMO_REGISTRATION_VALIDITY", "AIPAY_DEMO_CHANNELS"
+	for _, legacy := range []bool{false, true} {
+		d := newDriver(t.TempDir(), "", "setup")
+		if legacy {
+			d.put("registry-start", "2026-11-01T00:00:00Z")
+		}
+		d.pinSettings("setup", "")
+		if d.validity != 168*time.Hour || d.selection != allChannels || d.required("registration-validity") != defaultValidity.String() || d.required("channels") != allChannels {
+			t.Fatal("default or legacy settings changed")
+		}
+	}
+	d := newDriver(t.TempDir(), "", "setup")
+	t.Run("first use", func(t *testing.T) {
+		t.Setenv(duration, "8760h")
+		t.Setenv(channels, md5Channel)
+		d.pinSettings("setup", "packages")
+		t.Setenv(duration, "31536000s")
+		d.pinSettings("setup", "")
+	})
+	reopened := newDriver(d.root, "", "setup")
+	reopened.pinSettings("setup", "")
+	if reopened.validity != 8760*time.Hour || reopened.selection != md5Channel {
+		t.Fatal("plain setup lost pinned settings")
+	}
+	for _, legacy := range []bool{true, false} {
+		d := reopened
+		if legacy {
+			d = newDriver(t.TempDir(), "", "setup")
+			d.put("registry-start", "2026-11-01T00:00:00Z")
+		}
+		original := file(filepath.Join(d.dir, "state.json"))
+		t.Run("conflicts", func(t *testing.T) {
+			t.Setenv(duration, "1h")
+			want := d.validity.String()
+			if msg := failureText(func() { d.pinSettings("setup", "registry") }); !strings.Contains(msg, "saved registrations use "+want) {
+				t.Fatal(msg)
+			}
+			if legacy {
+				t.Setenv(channels, md5Channel)
+			} else {
+				t.Setenv(channels, allChannels)
+			}
+			if msg := failureText(func() { d.pinSettings("setup", "channels") }); !strings.Contains(msg, "saved channel selection") {
+				t.Fatal(msg)
+			}
+		})
+		if !bytes.Equal(original, file(filepath.Join(d.dir, "state.json"))) {
+			t.Fatal("conflict changed saved settings")
+		}
+	}
+	for _, val := range []string{"", "1d", "3599s", "1h0.1s", "8760h1s"} {
+		t.Run("bad duration", func(t *testing.T) {
+			t.Setenv(duration, val)
+			expectFailure(t, func() { newDriver(t.TempDir(), "", "setup").pinSettings("setup", "") })
+		})
+	}
+	for _, val := range []string{"", epayChannel, "epay_v1,sim_form_md5", "sim_form_md5,", "sim_form_md5, epay_v1"} {
+		t.Run("bad channels", func(t *testing.T) {
+			t.Setenv(channels, val)
+			expectFailure(t, func() { newDriver(t.TempDir(), "", "setup").pinSettings("setup", "") })
+		})
+	}
+	if registrationDuration("3600s") != time.Hour {
+		t.Fatal("minimum duration")
+	}
+}
+
+func TestUnselectedChannelRefusesBeforeWrites(t *testing.T) {
+	t.Setenv("AIPAY_DEMO_CHANNELS", md5Channel)
+	for _, mode := range []string{"native", "k8s"} {
+		t.Setenv("AIPAY_DEMO_TARGET", mode)
+		root := t.TempDir()
+		demo := "demo"
+		if mode == "k8s" {
+			demo = "demo-k8s"
+		}
+		for _, target := range []string{"main", "upstream-notices", riskExtensionPlatform, riskExtensionSellerRejected, riskExtensionSuperseded, mismatchReverify, mismatchRefund, mismatchRefundFailed, livePhase} {
+			for _, action := range []string{"run", "setup"} {
+				if action == "setup" && target != livePhase {
+					continue
+				}
+				err := execute([]string{root, ".", action, target})
+				if err == nil || !strings.Contains(err.Error(), "requires "+epayChannel) || !strings.Contains(err.Error(), "pinned channel selection is "+md5Channel) {
+					t.Fatalf("%s %s %s: %v", mode, action, target, err)
+				}
+			}
+		}
+		// Only the empty role lock may exist.
+		entries, err := os.ReadDir(filepath.Join(root, demo))
+		if err != nil || len(entries) != 1 || entries[0].Name() != "driver.lock" {
+			t.Fatal("refusal wrote driver material", entries, err)
+		}
+	}
+}
+
+func TestKubeSettingsRefusedOnNative(t *testing.T) {
+	t.Setenv("AIPAY_DEMO_TARGET", "native")
+	for _, key := range []string{upstreamOriginKey, cashierOriginKey, notifyOriginKey, callbackCIDRsKey, backendApproversKey} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "")
+			for _, action := range []string{"setup", "run", "serve", "adopt-telegram-bots"} {
+				err := execute([]string{t.TempDir(), ".", action})
+				if err == nil || !strings.Contains(err.Error(), key+" requires AIPAY_DEMO_TARGET=k8s") {
+					t.Fatal(action, err)
+				}
+			}
+			if key == notifyOriginKey {
+				checkTargetSettings(false, true)
+			}
+		})
+	}
+}
+
+func TestNativeOnlyScenariosRefuseBeforeStateCreation(t *testing.T) {
+	t.Setenv("AIPAY_DEMO_TARGET", "k8s")
+	for _, target := range []string{importBots, domainPoolScenario} {
+		root := t.TempDir()
+		err := execute([]string{root, ".", "run", target})
+		if err == nil || !strings.Contains(err.Error(), target+" requires the native") {
+			t.Fatalf("%s: %v", target, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "demo-k8s")); !os.IsNotExist(err) {
+			t.Fatal("native-only scenario created Kubernetes state")
+		}
+	}
+}

@@ -160,6 +160,18 @@ func TestGatewayPrebuiltPackages(t *testing.T) {
 	}
 	check(os.Remove(filepath.Join(packages, "epay_v1_verify", "manifest.json")))
 	expectFailure(t, d.packages)
+	md5Root := t.TempDir()
+	check(atomic(filepath.Join(md5Root, "env/payment.env"), file(filepath.Join(root, "env/payment.env"))))
+	md5 := newDriver(md5Root, d.repo, "setup")
+	t.Setenv("AIPAY_DEMO_CHANNELS", md5Channel)
+	md5.pinSettings("setup", "packages")
+	md5.packages()
+	for _, code := range codes {
+		_, built := md5.data["package/"+code]
+		if built != strings.HasPrefix(code, md5Channel) {
+			t.Fatal("package selection", code)
+		}
+	}
 }
 
 func TestDemoOrderRouting(t *testing.T) {

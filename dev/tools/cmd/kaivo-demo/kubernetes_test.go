@@ -339,10 +339,11 @@ func TestKubeCashier(t *testing.T) {
 func TestKubeFixtureCredentialHandoff(t *testing.T) {
 	k := fakeKube(t)
 	t.Setenv("DEMO_TEST_VALUE", "bot-secret-sentinel")
+	k.configs["backend"] = map[string]string{"AIPAY_TOTP_ENROLLMENT_ORIGIN": "https://merchant.beta.012100.xyz"}
 	check(atomic(filepath.Join(k.dir, "merchant-key.json"), encoded(object{"PID": "123", "Key": "merchant-secret-sentinel"})))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var cfg fixtureConfig
-		if r.URL.Path != "/config" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer bot-secret-sentinel" || json.NewDecoder(r.Body).Decode(&cfg) != nil || cfg.Token != "" || !bytes.Contains(cfg.V1, []byte("merchant-secret-sentinel")) {
+		if r.URL.Path != "/config" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer bot-secret-sentinel" || json.NewDecoder(r.Body).Decode(&cfg) != nil || cfg.Webhook != "https://merchant.beta.012100.xyz/telegram/webhook" || cfg.Token != "" || !bytes.Contains(cfg.V1, []byte("merchant-secret-sentinel")) {
 			t.Error("invalid fixture handoff")
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -410,5 +411,36 @@ func TestKubeOwnerKeepsWorkloadIdentity(t *testing.T) {
 	plain := ownerPod(func() object { var d object; decode(file("testdata/deployment.json"), &d); return d }(), "business", "iam-admin-test", "iam", sellersDatabase, t.TempDir(), []string{"sellers", "list"})
 	if obj(plain["spec"])["serviceAccountName"] != "iam-migrate" {
 		t.Fatal("owner without a GCP token must keep the migrate ServiceAccount")
+	}
+}
+
+func TestOwnerPodSelectsNamedContainer(t *testing.T) {
+	for _, tc := range []struct {
+		names []string
+		ok    bool
+	}{
+		{[]string{"backend"}, true}, {[]string{"nginx", "backend"}, true}, {[]string{"nginx"}, false}, {[]string{"backend", "backend"}, false},
+	} {
+		var deployment object
+		decode(file("testdata/deployment.json"), &deployment)
+		spec := obj(obj(obj(deployment["spec"])["template"])["spec"])
+		var containers []any
+		for _, name := range tc.names {
+			containers = append(containers, object{"name": name, "image": name + ":test"})
+		}
+		spec["containers"] = containers
+		spec["initContainers"] = []any{object{"name": "init"}, object{"name": "edge", "restartPolicy": "Always"}, object{"name": "prepare"}}
+		msg := failureText(func() {
+			pod := ownerPod(deployment, "beta", "backend-admin", "backend", "AIPAY_BACKEND_APPROVERS_DATABASE_URL", t.TempDir(), []string{"approvers", "list"})
+			got := obj(pod["spec"])
+			cs := got["containers"].([]any)
+			init := got["initContainers"].([]any)
+			if len(cs) != 1 || obj(cs[0])["image"] != "backend:test" || len(init) != 2 || obj(init[0])["name"] != "init" || obj(init[1])["name"] != "prepare" {
+				t.Fatal("owner Pod retained sidecars or lost init containers")
+			}
+		})
+		if (msg == "") != tc.ok {
+			t.Fatal("unexpected owner Pod validation", tc.names)
+		}
 	}
 }

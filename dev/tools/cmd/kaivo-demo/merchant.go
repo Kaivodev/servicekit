@@ -269,7 +269,7 @@ func (d *driver) bot(key, cmd string) string {
 const merchantActivationStep = "审核员审核与商户启用"
 
 func (d *driver) enrollBotTOTP(name, link string) {
-	token := capture(`^https://merchant\.aipay\.test/totp/enroll/([A-Za-z0-9_-]+)$`, link)
+	token := capture("^"+regexp.QuoteMeta(d.origins.merchant)+`/totp/enroll/([A-Za-z0-9_-]+)$`, link)
 	p := "/totp/enroll/" + token
 	b := d.browser("merchant")
 	code, page := b.http("GET", p, "/totp/enroll/{token}", "", nil, nil)

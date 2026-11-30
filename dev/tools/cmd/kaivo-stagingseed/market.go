@@ -110,7 +110,7 @@ func marketInputs(old, result materials, now time.Time, refresh bool) error {
 		}
 	}
 	market := jsonFile(observations)
-	coverage := jsonFile(map[string]any{"covered": true, "as_of": stamp(now), "expires_at": stamp(now.Add(time.Hour))})
+	coverage := coverageFile(now)
 	// stack_config.refresh measures json.dumps(records) with Python's default
 	// comma/colon spacing; the two actual ConfigMap values must fit as well.
 	spaced := jsontext.Value(market)

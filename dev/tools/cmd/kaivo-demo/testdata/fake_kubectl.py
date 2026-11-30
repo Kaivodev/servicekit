@@ -54,6 +54,13 @@ elif verb == "get":
     if args[0] == "deployment":
         spec = json.loads((Path(__file__).parent / "deployment.json").read_text().replace('"iam"', json.dumps(args[1])))
         print(json.dumps(spec))
+    elif args[:3] == ["pods", "-l", "app.kubernetes.io/name=upstream-sim"]:
+        print(json.dumps({"items": [
+            {"status": {"phase": "Running", "podIP": "10.1.0.2"}},
+            {"status": {"phase": "Pending", "podIP": "10.1.0.3"}},
+            {"metadata": {"deletionTimestamp": "now"}, "status": {"phase": "Running", "podIP": "10.1.0.4"}},
+            {"status": {"phase": "Running", "podIP": "10.1.0.1"}},
+        ]}))
     elif args[0] == "pod":
         print(os.getenv("POD_PHASE", "Succeeded"))
     elif args[0] in ("secret", "configmap") and cm_path(args[1]).exists():
@@ -104,7 +111,29 @@ elif verb == "patch":
 elif verb == "delete":
     assert args[1] == json.loads((root / "pod").read_text())["metadata"]["name"]
 elif verb == "logs":
-    print("private-pod-log-sentinel")
+    if (root / "backend-fingerprints.json").exists():
+        pod = json.loads((root / "pod").read_bytes())
+        container, = pod["spec"]["containers"]
+        service = container["name"]
+        command = container["args"]
+        assert command[0] == "approvers"
+        if service == "ledger":
+            print((root / "ledger-approvers.json").read_text())
+        elif service == "backend":
+            env = {v["name"]: v for v in container["env"]}
+            assert env["AIPAY_BACKEND_APPROVERS_DATABASE_URL"]["valueFrom"]["secretKeyRef"] == {"name": "pg-backend", "key": "uri"}
+            if command == ["approvers", "list"]:
+                print("[]")
+            else:
+                assert command == ["approvers", "register", "/run/kaivo/declaration/input.json"]
+                row = json.loads(pod["metadata"]["annotations"]["kaivo.dev/declaration"])
+                row["spki_sha256"] = json.loads((root / "backend-fingerprints.json").read_text())[row["iam_user_id"]]
+                row["key_id"] = row["approver_id"]
+                print(json.dumps([row]))
+        else:
+            sys.exit(1)
+    else:
+        print("private-pod-log-sentinel")
 else:
     print("private-kubectl-error-sentinel", file=sys.stderr)
     sys.exit(2)

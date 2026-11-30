@@ -144,7 +144,8 @@ func (d *driver) registration() {
 			d.evidence("payment_key_id", paymentKey)
 		})
 	}
-	if d.poolPublicAddr != "" || d.managedTelegram {
+	k, _ := d.demoEnvironment.(*kubeEnvironment)
+	if d.poolPublicAddr != "" || d.managedTelegram || k != nil && k.backendApprovers {
 		for _, n := range approvers {
 			d.liveStep("Backend 审批登记 "+n, func() {
 				kid, _, _ := d.registerApprovalKey("backend", n)
@@ -165,7 +166,8 @@ func (d *driver) registerApprovalKey(service, n string) (string, string, string)
 	from := d.value("registry-start", func() string { return time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339) })
 	start, e := time.Parse(time.RFC3339, from)
 	check(e)
-	until := start.Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	end := start.Add(d.validity)
+	until := end.Format(time.RFC3339)
 	p := d.declaration(service+"-"+n, object{"approver_id": person, "iam_user_id": user, "credential_id": key.ID, "rp_id": d.origins.rpID(), "public_key_cose": key.cose(), "valid_from": from, "valid_until": until})
 	var entries []object
 	decode(d.owner(service, dbvar, "approvers", "list"), &entries)
@@ -187,7 +189,7 @@ func (d *driver) registerApprovalKey(service, n string) (string, string, string)
 		require(active["rp_id"] == d.origins.rpID() && active["approver_id"] == person && active["iam_user_id"] == user &&
 			active["revoked_at"] == nil && sameInstant(active["valid_from"], from) && sameInstant(active["valid_until"], until),
 			"backend registrar declaration mismatch")
-		require(time.Now().Before(start.Add(7*24*time.Hour)), "backend approver registration expired")
+		require(time.Now().Before(end), "backend approver registration expired")
 	}
 	return str(active, "key_id"), from, until
 }
@@ -291,7 +293,7 @@ func (d *driver) seller() {
 	d.liveStep("Seller upstream bot binding", d.setupUpstreamBinding)
 	if reviewer, ok := d.demoEnvironment.(sellerReviewer); ok {
 		d.liveStep("开发卖方审核资料", func() {
-			reviewer.sellerReview(d.required("seller-account"), d.required("seller-owner"), d.required("seller-email"))
+			reviewer.sellerReview(d.required("seller-account"), d.required("seller-owner"), d.required("seller-email"), d.validity)
 		})
 	}
 	d.deposits()

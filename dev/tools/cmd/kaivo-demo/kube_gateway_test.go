@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,8 +73,8 @@ func TestPartialGatewayOverlayStopsBeforeSetup(t *testing.T) {
 }
 
 func TestKubeGatewayPackages(t *testing.T) {
+	t.Setenv("AIPAY_DEMO_NS_SIM", "custom-sim")
 	k := fakeKube(t)
-	k.namespaces["sim"] = "custom-sim"
 	const host = "upstream-sim.custom-sim.svc.cluster.local"
 	root := t.TempDir()
 	packages := filepath.Join(root, "prebuilt")
@@ -113,7 +115,8 @@ func TestKubeGatewayPackages(t *testing.T) {
 			t.Fatal("missing Kubernetes gateway upload")
 		}
 	}
-	k.namespaces["sim"] = "other-sim"
+	t.Setenv("AIPAY_DEMO_NS_SIM", "other-sim")
+	d.demoEnvironment = fakeKube(t)
 	if msg := failureText(func() { d.upload(epayChannel) }); !strings.Contains(msg, "upstream-sim.other-sim.svc.cluster.local") {
 		t.Fatal("upload must recheck the current simulator domain")
 	}
@@ -169,5 +172,100 @@ func TestKubeSimulatorPort(t *testing.T) {
 				t.Fatal("incorrect port validation")
 			}
 		})
+	}
+}
+
+func TestKubeOriginsAndCallbackSources(t *testing.T) {
+	k := fakeKube(t)
+	e := k.addresses()
+	if e.sim != "http://127.0.0.1:9080" || e.gateway != "http://upstream-sim.kaivo-sim.svc.cluster.local:9080" || e.cashier != e.sim ||
+		e.notify != "http://demo-fixtures.kaivo-sim.svc.cluster.local:8082" || k.backendApprovers {
+		t.Fatal("staging defaults changed")
+	}
+	if got := strings.Join(k.callbackCIDRs(), ","); got != "10.1.0.1/32,10.1.0.2/32" {
+		t.Fatal("default Pod callback addresses", got)
+	}
+	const public = "https://sim.beta.012100.xyz"
+	const notify = "https://notify.beta.012100.xyz:8443"
+	const cidrs = "10.2.0.0/16,fd00::/64"
+	t.Setenv(upstreamOriginKey, public)
+	t.Run("public upstream with default cashier", func(t *testing.T) {
+		k := fakeKube(t)
+		k.materials["inputs/upstream-sim/config.json"] = encoded(object{"base_url": k.cashier})
+		if msg := failureText(k.checkCashierOrigin); !strings.Contains(msg, cashierOriginKey) {
+			t.Fatal("public upstream accepted the loopback cashier")
+		}
+	})
+	t.Setenv(cashierOriginKey, public)
+	t.Setenv(notifyOriginKey, notify)
+	t.Setenv(callbackCIDRsKey, cidrs)
+	t.Setenv(backendApproversKey, "true")
+	k = fakeKube(t)
+	e = k.addresses()
+	if e.gateway != public || e.cashier != public || e.notify != notify || e.sim != "http://127.0.0.1:9080" || strings.Join(k.callbackCIDRs(), ",") != cidrs || !k.backendApprovers {
+		t.Fatal("incorrect beta endpoints")
+	}
+	d := newDriver(t.TempDir(), "", "setup")
+	d.demoEnvironment = k
+	if msg := failureText(func() { d.pinSettings("setup", "packages") }); !strings.Contains(msg, "AIPAY_DEMO_CHANNELS="+md5Channel) || len(d.data) != 0 {
+		t.Fatal("public simulator needs MD5-only state")
+	}
+	t.Setenv("AIPAY_DEMO_CHANNELS", md5Channel)
+	d.pinSettings("setup", "packages")
+	client, addr := k.cashierClient()
+	tr := client.Transport.(*http.Transport)
+	if addr != "" || tr.Proxy != nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 || tr.TLSClientConfig.InsecureSkipVerify || tr.TLSClientConfig.RootCAs != nil ||
+		client.Timeout != localHTTP.Timeout || client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+		t.Fatal("incorrect public cashier transport")
+	}
+	if d.createParams("one", "1.00").Get("notify_url") != notify+"/notify" {
+		t.Fatal("incorrect notification target")
+	}
+	k.materials["inputs/upstream-sim/config.json"] = []byte(`{"base_url":"https://other.example.com","control_token":"private-sentinel"}`)
+	if msg := failureText(d.channels); !strings.Contains(msg, cashierOriginKey) || strings.Contains(msg, "private-sentinel") {
+		t.Fatal("expected cashier mismatch before channel login")
+	}
+	k.materials["inputs/upstream-sim/config.json"] = encoded(object{"base_url": public})
+	k.checkCashierOrigin()
+}
+
+func TestKubeSettingValidation(t *testing.T) {
+	for _, key := range []string{upstreamOriginKey, cashierOriginKey, notifyOriginKey} {
+		t.Run(key, func(t *testing.T) {
+			for _, raw := range []string{"https://sim.example.com", "https://sim.example.com:8443", "http://service.ns.svc.cluster.local:8080"} {
+				t.Setenv(key, raw)
+				if kubeOrigin(key, "") != raw {
+					t.Fatal("valid origin rejected")
+				}
+			}
+			bad := []string{"", "https://a.b:443", "https://a.b:", "https://a.b:08443", "https://a.b:65536", "https://a.b#", "https://a.b?", "https://a.b/", "https://user:sentinel@a.b", "http://public.example.com", "http://test.ns.svc", "https://a.B", "http://test.ns.svc.cluster.local:80", "https://127.0.0.1"}
+			if key != cashierOriginKey {
+				bad = append(bad, "http://127.0.0.1:9081")
+			} else {
+				t.Setenv(key, "http://127.0.0.1:19080")
+				kubeOrigin(key, "")
+			}
+			for _, value := range bad {
+				t.Setenv(key, value)
+				if msg := failureText(func() { kubeOrigin(key, "") }); !strings.Contains(msg, key) || strings.Contains(msg, "sentinel") {
+					t.Fatal("invalid origin accepted or exposed")
+				}
+			}
+		})
+	}
+	for _, raw := range []string{"", "::/0", "0.0.0.0/0", "10.1.2.3/8", "10.0.0.0/8,10.0.0.0/8", "::1/128,10.0.0.0/8", "fd00:0::/64", "bad"} {
+		expectFailure(t, func() { callbackPrefixes(raw) })
+	}
+	for _, value := range []string{"false", "1", "True", ""} {
+		t.Setenv(backendApproversKey, value)
+		msg := failureText(func() {
+			k := fakeKube(t)
+			if k.backendApprovers {
+				t.Fatal("enabled backend approvers")
+			}
+		})
+		if (msg == "") != (value == "false") {
+			t.Fatal("incorrect backend approver validation")
+		}
 	}
 }

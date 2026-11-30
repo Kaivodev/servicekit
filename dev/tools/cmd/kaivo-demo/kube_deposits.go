@@ -59,10 +59,10 @@ func (k *kubeEnvironment) requireDevelopment(service string) {
 	require(k.env(service)["AIPAY_ENVIRONMENT"] == "development", service+" requires AIPAY_ENVIRONMENT=development for demo inputs")
 }
 
-func (k *kubeEnvironment) sellerReview(seller, owner, email string) {
+func (k *kubeEnvironment) sellerReview(seller, owner, email string, validity time.Duration) {
 	k.requireDevelopment("payment")
 	k.updateConfigMap(k.namespaces["business"], "payment-inputs", func(data map[string]string) map[string]string {
-		out, changed := mergeSellerReview([]byte(data[reviewsKey]), seller, owner, email, time.Now())
+		out, changed := mergeSellerReview([]byte(data[reviewsKey]), seller, owner, email, time.Now(), validity)
 		if !changed {
 			return nil
 		}

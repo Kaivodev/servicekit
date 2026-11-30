@@ -98,20 +98,20 @@ func epayMerchantKey(accountKey string, old fields) (string, error) {
 	return string(key[:]), nil
 }
 
-func simulatorInputs(old, result materials) error {
+func simulatorInputs(old, result materials, profile seedProfile) error {
 	var cfg simConfig
 	var account, epay simAccount
 	simFile, hasSim := old[simPrivate]["config.json"]
 	if hasSim {
 		if jsonv2.Unmarshal([]byte(simFile), &cfg) != nil || cfg.Environment != "test" || cfg.Listen != "0.0.0.0:9080" ||
-			cfg.BaseURL != "http://127.0.0.1:9080" || len(cfg.Control) < 16 {
+			cfg.BaseURL != profile.simOrigin || len(cfg.Control) < 16 {
 			return invalid(simPrivate, "config.json")
 		}
 		for _, a := range cfg.Accounts {
 			switch {
 			case a.ID == "md5-demo" && a.Style == "form-md5" && a.Shared != "" && a.Query != "" && a.PID == 0 && account.ID == "":
 				account = a
-			case a.ID == "epay-demo" && a.Style == "epay-v1" && a.PID == 1001 && validMerchantKey(a.Shared) && a.Query == "" && epay.ID == "":
+			case !profile.beta && a.ID == "epay-demo" && a.Style == "epay-v1" && a.PID == 1001 && validMerchantKey(a.Shared) && a.Query == "" && epay.ID == "":
 				epay = a
 			default:
 				return invalid(simPrivate, "config.json")
@@ -120,6 +120,9 @@ func simulatorInputs(old, result materials) error {
 		if account.ID == "" {
 			return invalid(simPrivate, "config.json")
 		}
+	}
+	if _, ok := old[handoff]["epay.json"]; profile.beta && ok {
+		return invalid(handoff, "epay.json")
 	}
 	// The demo reads the trade handoff from md5-demo in the simulator Secret.
 	// Recover the old key if a previous bootstrap stopped before publishing that Secret.
@@ -157,15 +160,25 @@ func simulatorInputs(old, result materials) error {
 	}
 
 	if !hasSim {
-		cfg = simConfig{Environment: "test", Listen: "0.0.0.0:9080", BaseURL: "http://127.0.0.1:9080", Control: randomURL(),
+		cfg = simConfig{Environment: "test", Listen: "0.0.0.0:9080", BaseURL: profile.simOrigin, Control: randomURL(),
 			Accounts: []simAccount{{ID: "md5-demo", Style: "form-md5", Shared: shared, Query: readOnly}}}
 	}
-	merchantKey, err := epayMerchantKey(epay.Shared, old[handoff])
-	if err != nil {
-		return err
+	addEPay := !profile.beta && epay.ID == ""
+	if !profile.beta {
+		merchantKey, err := epayMerchantKey(epay.Shared, old[handoff])
+		if err != nil {
+			return err
+		}
+		if addEPay {
+			cfg.Accounts = append(cfg.Accounts, simAccount{ID: "epay-demo", Style: "epay-v1", PID: 1001, Shared: merchantKey})
+		}
+		epayFile, ok := old[handoff]["epay.json"]
+		if !ok {
+			epayFile = jsonFile(fields{"merchant_key": merchantKey})
+		}
+		result[handoff]["epay.json"] = epayFile
 	}
-	if epay.ID == "" {
-		cfg.Accounts = append(cfg.Accounts, simAccount{ID: "epay-demo", Style: "epay-v1", PID: 1001, Shared: merchantKey})
+	if !hasSim || addEPay {
 		data, err := jsonv2.Marshal(cfg)
 		if err != nil {
 			return invalid(simPrivate, "config.json")
@@ -177,15 +190,10 @@ func simulatorInputs(old, result materials) error {
 	}
 	result[simPrivate]["config.json"] = simFile
 	result[handoff]["query.json"] = queryFile
-	epayFile, ok := old[handoff]["epay.json"]
-	if !ok {
-		epayFile = jsonFile(fields{"merchant_key": merchantKey})
-	}
-	result[handoff]["epay.json"] = epayFile
 	return nil
 }
 
-func seedInputs(old, result materials, now time.Time) error {
+func seedInputs(old, result materials, now time.Time, profile seedProfile) error {
 	// Bring devchain up before IAM has enrolled a seller. A later bootstrap
 	// publishes the live chain at its resourceVersion, preserving driver-owned keys.
 	chain, exists := old[bootstrapDataset]["chain.json"]
@@ -202,13 +210,14 @@ func seedInputs(old, result materials, now time.Time) error {
 	if err := opaqueKeys(old, result); err != nil {
 		return err
 	}
-	if err := simulatorInputs(old, result); err != nil {
+	if err := simulatorInputs(old, result, profile); err != nil {
 		return err
 	}
-	fixtureHost := "demo-fixtures." + namespace(sim) + ".svc.cluster.local"
-	result[backendInputs]["bot-api-base-url"] = "http://" + fixtureHost + ":8081"
-	result[notifierInputs]["egress-proxy"] = "http://" + fixtureHost + ":3128"
-	result[notifierInputs]["allowed-hosts"] = fixtureHost
+	if profile.botAPI != "" {
+		result[backendInputs]["bot-api-base-url"] = profile.botAPI
+	}
+	result[notifierInputs]["egress-proxy"] = profile.proxy
+	result[notifierInputs]["allowed-hosts"] = profile.hosts
 	result[iamInputs]["routes.json"] = routesJSON
 	since, ok := old[iamInputs]["signer-valid-from"]
 	if !ok {

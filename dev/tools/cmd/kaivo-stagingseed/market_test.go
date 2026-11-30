@@ -1,11 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -110,5 +121,92 @@ with tempfile.TemporaryDirectory() as tmp:
 	slices.Sort(files)
 	if strings.Join(files, " ") != "coverage.json market.json rate.json usd-rates.json" {
 		t.Fatal("incorrect set of market files")
+	}
+}
+
+func TestCoverageCommands(t *testing.T) {
+	t.Setenv("KAIVO_STAGING_PROFILE", "invalid")
+	t.Setenv("KUBECTL", filepath.Join(t.TempDir(), "no-kubectl"))
+	for _, mode := range []string{"", "production", "Development"} {
+		t.Setenv("AIPAY_ENVIRONMENT", mode)
+		for _, args := range [][]string{{"coverage"}, {"coverage", "apply"}} {
+			var out bytes.Buffer
+			if err := run(args, &out, testTime); err == nil || !strings.Contains(err.Error(), "AIPAY_ENVIRONMENT") || out.Len() != 0 {
+				t.Fatal("coverage command accepted non-development environment")
+			}
+		}
+	}
+	t.Setenv("AIPAY_ENVIRONMENT", "development")
+	for _, ns := range []string{"", "beta-reconciliation"} {
+		t.Setenv("AIPAY_DEMO_NS_RECONCILIATION", ns)
+		var out bytes.Buffer
+		if err := run([]string{"coverage"}, &out, testTime); err != nil {
+			t.Fatal(err)
+		}
+		if ns == "" {
+			ns = "kaivo-reconciliation"
+		}
+		want := fmt.Sprintf(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"reconciliation-inputs","namespace":%q},"data":{"coverage.json":%q}}`,
+			ns, "{\"as_of\":\"2026-11-19T12:30:10.765000Z\",\"covered\":true,\"expires_at\":\"2026-11-19T13:30:10.765000Z\"}\n")
+		if !reflect.DeepEqual(decoded[map[string]any](t, out.String()), decoded[map[string]any](t, want)) {
+			t.Fatal("unexpected coverage manifest fields or expiry")
+		}
+	}
+}
+
+func TestCoverageApplyTLS(t *testing.T) {
+	t.Setenv("AIPAY_ENVIRONMENT", "development")
+	t.Setenv("AIPAY_DEMO_NS_RECONCILIATION", "beta-reconciliation")
+	var body bytes.Buffer
+	if err := run([]string{"coverage"}, &body, testTime); err != nil {
+		t.Fatal(err)
+	}
+	var calls, status atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		got, err := io.ReadAll(r.Body)
+		if r.Method != "PATCH" || r.URL.RequestURI() != "/api/v1/namespaces/beta-reconciliation/configmaps/reconciliation-inputs?fieldManager=kaivo-coverage&force=true" ||
+			r.Header.Get("Authorization") != "Bearer test-secret" || r.Header.Get("Content-Type") != "application/apply-patch+yaml" ||
+			err != nil || !bytes.Equal(got, bytes.TrimSpace(body.Bytes())) {
+			t.Error("unexpected Kubernetes apply request")
+		}
+		w.Header().Set("Location", "/credential-sentinel")
+		w.WriteHeader(int(status.Load()))
+		io.WriteString(w, "sensitive-response")
+	}))
+	defer srv.Close()
+	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port))
+	dir := t.TempDir()
+	apply := func() error { return coverage(io.Discard, testTime, true, dir) }
+	write := func(key string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, key), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("ca.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+	if err := apply(); err == nil || !strings.Contains(err.Error(), "token") {
+		t.Fatal("missing token accepted")
+	}
+	write("token", []byte("test-secret\n"))
+	for _, key := range []string{"KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "")
+			if err := apply(); err == nil {
+				t.Fatal("missing API endpoint accepted")
+			}
+		})
+	}
+	for i, code := range []int32{200, 201, 307, 403, 500} {
+		status.Store(code)
+		err := apply()
+		if calls.Load() != int32(i+1) || (code < 300) != (err == nil) || err != nil && err.Error() != fmt.Sprintf("coverage apply HTTP %d", code) {
+			t.Fatal("unexpected request count or status diagnostic")
+		}
+	}
+	write("ca.crt", []byte("not a CA"))
+	if err := apply(); err == nil {
+		t.Fatal("missing trusted CA accepted")
 	}
 }

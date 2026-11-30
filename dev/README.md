@@ -157,6 +157,66 @@ Run in a dedicated development staging environment. One `setup` completes IAM re
 | `KAIVO_DEMO_PLUGIN_PACKAGES` | Optional prebuilt Rust package directory for gateway mode. Each of the four plugin directories contains `manifest.json`, `plugin.wasm` and `fixtures/`. |
 | `AIPAY_DEMO_FIXTURE_DIR` | Fixture state directory in the container. Defaults to `/tmp/demo`. |
 
+### Always-on environment
+
+Use a dedicated development deployment and a separate driver state directory. Set the seed profile before full bootstrap and the driver settings before the first setup. Native and Kubernetes share only the channel selection and registration lifetime settings below.
+
+| Variable | Default and purpose |
+|---|---|
+| `AIPAY_DEMO_CHANNELS` | `sim_form_md5,epay_v1`. Set exactly `sim_form_md5` to provision only the MD5 trade and verification packages and accounts. |
+| `AIPAY_DEMO_REGISTRATION_VALIDITY` | `168h`. Go duration from `1h` through `8760h` in whole seconds, used for approvers, credential attestations and seller reviews. |
+| `AIPAY_DEMO_UPSTREAM_ORIGIN` | `http://upstream-sim.<sim namespace>.svc.cluster.local:9080`. Both selected manifests must allow the gateway hostname. HTTPS requires MD5-only selection. |
+| `AIPAY_DEMO_CASHIER_ORIGIN` | `http://127.0.0.1:9080`. An override must match the simulator Secret's `base_url`. An HTTPS upstream requires an HTTPS cashier matching that value. A public HTTPS cashier uses system trust. Simulator control always uses the port-forward. |
+| `AIPAY_DEMO_NOTIFY_ORIGIN` | `http://demo-fixtures.<sim namespace>.svc.cluster.local:8082`. Set this on the driver and the `serve-k8s` Pod. The receiver accepts both the Service Host and this origin's Host. |
+| `AIPAY_DEMO_CALLBACK_CIDRS` | Running simulator Pod IPs. An override is a nonempty, lexically sorted, comma-separated list of unique, masked CIDRs. Both IPv4 and IPv6 accept prefixes longer than zero. |
+| `AIPAY_DEMO_BACKEND_APPROVERS` | `false`. Set `true` to register both backend approvers through the backend owner Pod. |
+| Backend `AIPAY_TOTP_ENROLLMENT_ORIGIN` | `https://merchant.aipay.test`. Merchant browser and enrollment origin. Use a distinct hostname from the portals and cashier, including cashier hosts in the domain pool. |
+| `KAIVO_STAGING_PROFILE` | Only the full bootstrap reads this variable. It defaults to `staging` and also accepts `beta`. The following four settings belong to beta. |
+| `KAIVO_STAGING_NOTIFIER_PROXY` | Required in beta. Use `http://<service>.<namespace>.svc[.cluster.local]:<port>` for the notifier's egress proxy. The service must differ from the fixture. |
+| `KAIVO_STAGING_NOTIFIER_HOSTS` | Required in beta. Comma-separated, lexically sorted, unique lowercase public DNS names. |
+| `KAIVO_STAGING_SIM_ORIGIN` | Required in beta. Canonical public HTTPS origin for simulator cashier links. |
+| `KAIVO_STAGING_BOT_API_BASE_URL` | Unset omits `backend-inputs/bot-api-base-url`. Set `fixture` while setup needs the mock Bot API. |
+
+Driver origins accept canonical `scheme://host[:port]` with no default port, credentials, path, query or fragment. HTTPS accepts lowercase DNS hostnames. HTTP requires a `*.svc.cluster.local` host, with an additional `127.0.0.1:<port>` option for the simulator cashier. The sample merchant keeps its own operating domain and payment return URL.
+
+```sh
+export KAIVO_STAGING_PROFILE=beta
+export KAIVO_STAGING_NOTIFIER_PROXY=http://notifier-egress.kaivo-beta-business.svc:3128
+export KAIVO_STAGING_NOTIFIER_HOSTS=sim.beta.012100.xyz
+export KAIVO_STAGING_SIM_ORIGIN=https://sim.beta.012100.xyz
+export KAIVO_STAGING_BOT_API_BASE_URL=fixture
+
+export AIPAY_DEMO_TARGET=k8s
+export AIPAY_DEMO_NS_BUSINESS=kaivo-beta-business AIPAY_DEMO_NS_SIM=kaivo-beta-sim
+export AIPAY_DEMO_NS_LEDGER=kaivo-beta-ledger AIPAY_DEMO_NS_RECONCILIATION=kaivo-beta-reconciliation
+export AIPAY_DEMO_CHANNELS=sim_form_md5 AIPAY_DEMO_REGISTRATION_VALIDITY=2160h
+export AIPAY_DEMO_UPSTREAM_ORIGIN="$KAIVO_STAGING_SIM_ORIGIN"
+export AIPAY_DEMO_CASHIER_ORIGIN="$KAIVO_STAGING_SIM_ORIGIN"
+export AIPAY_DEMO_NOTIFY_ORIGIN=https://sim.beta.012100.xyz
+export AIPAY_DEMO_CALLBACK_CIDRS=203.0.113.10/32
+export AIPAY_DEMO_BACKEND_APPROVERS=true
+```
+
+Register the nodes' public addresses as seen by the edge in `AIPAY_DEMO_CALLBACK_CIDRS`. Re-register the addresses when a node is replaced. Queries keep orders moving in the meantime. On `sim.beta.012100.xyz`, the edge must route only the exact path `/notify` to the fixture. When backend omits the Telegram webhook URL, the driver configures the mock webhook at `<merchant origin>/telegram/webhook`. Beta seeds only `md5-demo` and omits `reconciliation-handoff/epay.json`. Both fixture bot credentials are retained. Rebootstrap checks the existing simulator origin and account set before emitting manifests. After setup, unset `KAIVO_STAGING_BOT_API_BASE_URL` and rebootstrap with the same apply field manager to remove its previously owned key.
+
+The driver pins both settings in private state. Later invocations inherit them, and conflicting overrides stop before provisioning. Older state implies both channels and an existing `registry-start` implies 168 hours. Keep simulated EPay out of environments that will add a real EPay channel. Two accounts with one channel code stop all callbacks for that code. Channel configurations are append-only, so removing a mistakenly created account requires rebuilding the database.
+
+The 365-day limit belongs to the driver. Payment and backend approvers, reconciliation approvers and dispute approvers, credential attestations and seller reviews accept a finite expiry after their start or issuance. Ledger approvers have no expiry. Reconciliation refuses a second active attestation for the same credential digest. Wait for expiry or revoke the active attestation before replacing it.
+
+For real market feeds, set the CronJob container's `command` to `["kaivo-stagingseed", "coverage", "apply"]` and set its schedule to `"*/30 * * * *"` (every 30 minutes). Set `AIPAY_ENVIRONMENT=development` and `AIPAY_DEMO_NS_RECONCILIATION` in the Pod and mount its Kubernetes API token and CA. Bind its ServiceAccount to a Role in the reconciliation namespace with this single rule. Bootstrap must already have created the ConfigMap.
+
+```yaml
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["reconciliation-inputs"]
+    verbs: ["patch"]
+```
+
+`kaivo-stagingseed coverage` prints the same manifest offline. Each refresh covers one hour from generation. Forced server-side apply as `kaivo-coverage` transfers ownership of only `data.coverage.json`. The four-key `market` procedure above can run later and reclaim that key while preserving other fields and market history. Reconciliation refuses development coverage files in production.
+
+For owner URIs with a Pod-local `sslrootcert`, the driver reads `<domain>-pg-ca/ca.crt` and verifies the URI hostname over the loopback forward. CI can exercise the TLS and HTTP paths locally. Live cluster RBAC and field ownership, the deployed CNPG CA and hostname, and real Telegram delivery require deployment validation.
+
 ### Kubernetes gateway overlay
 
 Use a fresh staging gateway deployment or one whose service owners have migrated the plugin registrations and credentials. Reconciliation records its mode in `reconciliation_verification_mode`. Keep the private demo state with the deployment that created it. Deploy owns the gateway overlay, database migrations, per-role databases and wrapped keys. Follow its bootstrap and rollout procedure before running setup. [Deploy gateway overlay](../../deploy/k8s/staging/gateway/README.md)
@@ -171,7 +231,7 @@ Use a fresh staging gateway deployment or one whose service owners have migrated
 
 Setup and scenarios require both deployed gateway addresses. The overlay uses upstream-gateway v0.8.0, which migrates in a separate owner Job and runs as an application role, payment `c65983b` or later and reconciliation `0ce1baa` or later. Earlier builds reject the simulator's http cashier link in gateway mode, so orders stay unknown or are never released. Mount a projected ServiceAccount token for each caller with audience `kaivo:upstream-gateway-trade` or `kaivo:upstream-gateway-verification`, respectively. The two gateways verify issuer, audience and caller identity on plaintext gRPC. Allow DNS and development-only private HTTP from both roles to `http://upstream-sim.kaivo-sim.svc.cluster.local:9080`, and simulator callbacks to backend. Keep `AIPAY_PLUGIN_TEST_ONLY_ALLOW_HTTP=true` on payment, `AIPAY_RECONCILIATION_VERIFICATION_ALLOW_HTTP=on` on reconciliation and `AIPAY_EPAY_TEST_ONLY_ALLOW_HTTP_CASHIER=true` on the development backend. In gateway mode the payment and reconciliation switches only admit http payment links in upstream results. Channel setup registers the simulator Pod IPs for callbacks.
 
-Use the sibling upstream-gateway checkout or set `KAIVO_DEMO_PLUGIN_PACKAGES`. The driver checks the exact simulator hostname, including `AIPAY_DEMO_NS_SIM` overrides, in each package's `domains`. Minimum manifest versions are **0.3.1** for `sim_form_md5`, `sim_form_md5_verify` and `epay_v1`, and **0.2.1** for `epay_v1_verify`. The JSON/RSA pair also gained the staging domain in 0.3.1. The demo installs the form-md5 and EPay pairs.
+Use the sibling upstream-gateway checkout or set `KAIVO_DEMO_PLUGIN_PACKAGES`. The driver checks the exact simulator hostname, including `AIPAY_DEMO_NS_SIM` overrides, in each package's `domains`. Minimum manifest versions are **0.3.1** for `sim_form_md5`, `sim_form_md5_verify` and `epay_v1`, and **0.2.1** for `epay_v1_verify`. The JSON/RSA pair also gained the staging domain in 0.3.1. The default selection installs the form-md5 and EPay pairs.
 
 Bootstrap with this version of `kaivo-stagingseed`. The existing `upstream-sim-private/config.json` gains the `epay-demo` account (style `epay-v1`, numeric PID 1001). `reconciliation-handoff/epay.json` holds its `merchant_key` for independent sealing in the two gateways. Form-md5 uses its existing simulator trade key and `reconciliation-handoff/query.json`. The shared `iam-inputs/routes.json` authorizes `POST /api/v1/platform/channel-accounts/credentials` with `payment.channel.manage` for payment.
 
@@ -470,7 +530,7 @@ Operating notes
 - IAM limits `/start` to 3 requests per Telegram user in 5 minutes, including setup and prior scenarios. The driver queues requests using its local record. After a refusal, it waits a full window and retries once. When running multiple scenarios in sequence, allow about 2 minutes between them.
 - At the start of each scenario, the driver sends `/start` to refresh the merchant's Telegram session. IAM expires idle sessions after 30 minutes.
 - IAM counts all TOTP checks, including successful ones, toward a limit of 5 per account in 5 minutes. The driver uses at most 4 per window.
-- Seller review data is in `inputs/payment/seller-reviews.json`. The `开发卖方审核资料` (development seller review data) step of `demo setup seller` generates a digest from the account, user and email registered in IAM. It writes a record under `kaivo-demo-development` valid for 7 days on both native and K8s stacks. Payment rereads the file for each check.
+- Seller review data is in `inputs/payment/seller-reviews.json`. The `开发卖方审核资料` (development seller review data) step of `demo setup seller` generates a digest from the account, user and email registered in IAM. It writes a record under `kaivo-demo-development` for the pinned registration lifetime (7 days by default) on both native and K8s stacks. Payment rereads the file for each check.
 
 ### 2026-11-24 round 11 demo validation
 

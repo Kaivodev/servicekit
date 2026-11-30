@@ -406,6 +406,15 @@ func TestUpgradeFormMD5Seed(t *testing.T) {
 	}
 }
 
+func refuseSimulator(t *testing.T, c cluster, id objectID, file string) {
+	t.Helper()
+	serve(t, c, false)
+	var out, diag bytes.Buffer
+	if cli(nil, &out, &diag, testTime) == 0 || out.Len() != 0 || strings.TrimSpace(diag.String()) != invalid(id, file).Error() {
+		t.Fatal("expected a redacted simulator profile mismatch and empty stdout")
+	}
+}
+
 func TestRecoverTradeKeyFromPartialLegacySeed(t *testing.T) {
 	setupKubectl(t)
 	c := generate(t, nil, testTime)
@@ -583,5 +592,110 @@ func TestNamespaceOverrides(t *testing.T) {
 		if _, ok := market[id]; !ok {
 			t.Fatal("market manifest targeted a different namespace")
 		}
+	}
+}
+
+func setBetaProfile(t *testing.T) {
+	t.Helper()
+	t.Setenv("KAIVO_STAGING_PROFILE", "beta")
+	t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://sim.beta.012100.xyz")
+	t.Setenv("KAIVO_STAGING_NOTIFIER_HOSTS", "merchant.beta.012100.xyz,notify.beta.012100.xyz")
+	t.Setenv("KAIVO_STAGING_NOTIFIER_PROXY", "http://egress.beta-business.svc:3128")
+}
+
+func TestBetaBootstrapAndProfileReplay(t *testing.T) {
+	setupKubectl(t)
+	staging := generate(t, nil, testTime)
+	setBetaProfile(t)
+	refuseSimulator(t, staging, simPrivate, "config.json")
+	beta := generate(t, nil, testTime)
+	cfg := decoded[simConfig](t, raw(t, beta, simPrivate, "config.json"))
+	if cfg.BaseURL != os.Getenv("KAIVO_STAGING_SIM_ORIGIN") || len(cfg.Accounts) != 1 || cfg.Accounts[0].ID != "md5-demo" ||
+		len(beta[handoff].Data) != 1 || decoded[fields](t, raw(t, beta, handoff, "query.json"))["query_key"] != cfg.Accounts[0].Query ||
+		len(beta[backendInputs].Data) != 0 || beta[notifierInputs].Data["egress-proxy"] != os.Getenv("KAIVO_STAGING_NOTIFIER_PROXY") ||
+		beta[notifierInputs].Data["allowed-hosts"] != os.Getenv("KAIVO_STAGING_NOTIFIER_HOSTS") {
+		t.Fatal("incorrect beta simulator, handoff or fixture settings")
+	}
+	for _, key := range []string{"bot-token", "upstream-bot-token"} {
+		if value := raw(t, beta, fixturePrivate, key); value == "" || value != raw(t, beta, backendPrivate, key) {
+			t.Fatal("fixture credentials missing")
+		}
+	}
+	if !reflect.DeepEqual(beta, generate(t, beta, testTime.Add(time.Hour))) {
+		t.Fatal("repeated beta bootstrap changed material")
+	}
+	t.Run("EPay account at beta origin", func(t *testing.T) {
+		mixed := decoded[simConfig](t, raw(t, staging, simPrivate, "config.json"))
+		mixed.BaseURL = cfg.BaseURL
+		prior := beta[simPrivate].Data["config.json"]
+		defer func() { beta[simPrivate].Data["config.json"] = prior }()
+		beta[simPrivate].Data["config.json"] = base64.StdEncoding.EncodeToString([]byte(jsonFile(mixed)))
+		refuseSimulator(t, beta, simPrivate, "config.json")
+	})
+	t.Run("EPay handoff at beta origin", func(t *testing.T) {
+		beta[handoff].Data["epay.json"] = staging[handoff].Data["epay.json"]
+		defer delete(beta[handoff].Data, "epay.json")
+		refuseSimulator(t, beta, handoff, "epay.json")
+	})
+	t.Run("temporary mock bot", func(t *testing.T) {
+		t.Setenv("KAIVO_STAGING_BOT_API_BASE_URL", "fixture")
+		withMock := generate(t, beta, testTime)
+		if withMock[backendInputs].Data["bot-api-base-url"] != staging[backendInputs].Data["bot-api-base-url"] {
+			t.Fatal("mock bot API origin differs from staging")
+		}
+		beta = withMock
+	})
+	replayed := generate(t, beta, testTime)
+	if _, ok := replayed[backendInputs].Data["bot-api-base-url"]; ok {
+		t.Fatal("obsolete derived bot API field retained")
+	}
+	t.Run("changed beta origin", func(t *testing.T) {
+		t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://other.beta.012100.xyz")
+		refuseSimulator(t, beta, simPrivate, "config.json")
+	})
+	for _, k := range []string{"KAIVO_STAGING_SIM_ORIGIN", "KAIVO_STAGING_NOTIFIER_HOSTS", "KAIVO_STAGING_NOTIFIER_PROXY"} {
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("KAIVO_STAGING_PROFILE", "staging")
+	refuseSimulator(t, beta, simPrivate, "config.json")
+	t.Setenv("KAIVO_STAGING_PROFILE", "invalid")
+	generate(t, staging, testTime.Add(time.Minute), "market")
+}
+
+func TestBootstrapProfileValidation(t *testing.T) {
+	for key, bad := range map[string][]string{
+		"KAIVO_STAGING_NOTIFIER_PROXY": {"", "http://proxy.ns:8080", "http://proxy.ns.svc", "https://proxy.ns.svc:8080",
+			"http://demo-fixtures.kaivo-sim.svc:3128", "http://proxy.ns.svc.cluster.local:0", "http://user:secret@proxy.ns.svc:3128", "http://proxy.ns.svc:3128/"},
+		"KAIVO_STAGING_NOTIFIER_HOSTS": {"", "z.example.com,a.example.com", "x.example.com,x.example.com", "*.example.com", "localhost",
+			"127.0.0.1", "x.127", "X.example.com", "demo-fixtures.ns.svc.cluster.local", "example.com:443", "user:secret@example.com"},
+		"KAIVO_STAGING_SIM_ORIGIN": {"", "http://sim.example.com", "https://sim.example.com:443", "https://sim.example.com/", "https://127.0.0.1",
+			"https://sim.ns.svc", "https://user:secret@sim.example.com", "https://SIM.example.com", "https://sim.example.com?"},
+		"KAIVO_STAGING_BOT_API_BASE_URL": {"", "http://localhost:9081"},
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "")
+			if _, err := bootstrapProfile(); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatal("staging accepted beta setting")
+			}
+			setBetaProfile(t)
+			for _, value := range bad {
+				t.Setenv(key, value)
+				if _, err := bootstrapProfile(); err == nil || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "secret") {
+					t.Fatal("invalid beta setting accepted or leaked")
+				}
+			}
+		})
+	}
+	setBetaProfile(t)
+	t.Setenv("KAIVO_STAGING_NOTIFIER_PROXY", "http://egress.beta.svc.cluster.local:3128")
+	t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://sim.beta.012100.xyz:8443")
+	if _, err := bootstrapProfile(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KAIVO_STAGING_PROFILE", "")
+	if _, err := bootstrapProfile(); err == nil {
+		t.Fatal("empty profile accepted")
 	}
 }
