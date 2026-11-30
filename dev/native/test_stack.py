@@ -37,6 +37,31 @@ class Configuration(unittest.TestCase):
                     self.assertEqual(settings["mode"], "development")
                     self.assertIs(settings["migrate_on_start"], True)
 
+    def test_telegram_adoption_switch(self):
+        for value, expected in ((None, True), ("on", True), ("off", False)):
+            env = {} if value is None else {"AIPAY_DEV_TELEGRAM_ADOPTION": value}
+            with patch.dict(os.environ, env):
+                if value is None:
+                    os.environ.pop("AIPAY_DEV_TELEGRAM_ADOPTION", None)
+                self.assertIs(stack.telegram_adoption(), expected)
+        with patch.dict(os.environ, AIPAY_DEV_TELEGRAM_ADOPTION="maybe"), self.assertRaises(ValueError):
+            stack.telegram_adoption()
+
+    def test_migrate_adopts_only_when_enabled(self):
+        for value in ("on", "off"):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(stack, "ROOT", Path(tmp)), \
+                    patch.dict(os.environ, AIPAY_DEV_TELEGRAM_ADOPTION=value), \
+                    patch.object(stack, "service_env", return_value={}), \
+                    patch.object(stack, "read_env", return_value={}), \
+                    patch.object(stack.subprocess, "run") as run:
+                (Path(tmp) / "provisioned").touch()
+                for svc in stack.OWNERS:
+                    (Path(tmp) / "logs" / svc).mkdir(parents=True)
+                run.return_value.returncode = 0
+                stack.migrate()
+                adopted = [c for c in run.call_args_list if "adopt-telegram-bots" in c.args[0]]
+                self.assertEqual(len(adopted), value == "on")
+
     def test_existing_gateway_configs_gain_migrate_on_start(self):
         old = 'role = "trade"\nmode = "development"\nlisten = "127.0.0.1:9107"\n'
         with tempfile.TemporaryDirectory() as tmp:

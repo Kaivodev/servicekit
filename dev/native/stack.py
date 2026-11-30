@@ -111,7 +111,16 @@ def provision():
     (ROOT / "provisioned").touch(mode=0o600)
 
 
+def telegram_adoption():
+    """Deployments that decide by hand who wrote the old rows turn adoption off."""
+    value = os.environ.get("AIPAY_DEV_TELEGRAM_ADOPTION", "on")
+    if value not in ("on", "off"):
+        raise ValueError("AIPAY_DEV_TELEGRAM_ADOPTION must be on or off")
+    return value == "on"
+
+
 def migrate():
+    adopt = telegram_adoption()
     if not (ROOT / "provisioned").exists():
         raise ValueError("run provision with the prepared stack first")
     subprocess.run([str(ROOT / "bin/kaivo-devcollection"), "migrate"],
@@ -123,7 +132,7 @@ def migrate():
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         if result.returncode:
             raise RuntimeError(f"{svc} migration failed; inspect its migration.log")
-        if svc == "iam":
+        if svc == "iam" and adopt:
             subprocess.run([str(ROOT / "bin/kaivo-demo"), str(ROOT), str(LIBRARY), "adopt-telegram-bots"],
                            check=True)
         print(f"{svc} migrated", flush=True)

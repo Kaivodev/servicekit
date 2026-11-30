@@ -33,7 +33,7 @@ stack demo run cancel
 
 ## Native managed Telegram scenarios
 
-Use the many-bot fixture and backend migration 000008 with IAM migration 000024. For an existing local stack, run the following from the servicekit root. The migration checks key-zero history with the IAM owner connection and adopts it for merchant 10001 and upstream 10002. A conflicting adoption stops the upgrade. The local sealing key in `inputs/backend/telegram.key` belongs with the database backup.
+Use the many-bot fixture and backend migration 000008 with IAM migration 000024. For an existing local stack, run the following from the servicekit root. The migration checks key-zero history with the IAM owner connection and adopts it for merchant 10001 and upstream 10002. It stops on a conflicting resolution, or when the history contains update IDs below 10^12, which the mock driver never uses. Set `AIPAY_DEV_TELEGRAM_ADOPTION=off` where an operator decides between seal and adopt; the demo deployment does. The local sealing key in `inputs/backend/telegram.key` belongs with the database backup.
 
 ```sh
 python3 -B dev/native/stack.py down

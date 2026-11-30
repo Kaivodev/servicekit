@@ -5,10 +5,15 @@ import "strconv"
 type legacyRole struct {
 	Role, Resolution string
 	Adopted          int64            `json:"adopted_bot_id"`
+	MinOrder         *int64           `json:"min_order"`
 	Rows             map[string]int64 `json:"key_zero_rows"`
 }
 
 type ownerCommand func(string, string, ...string) []byte
+
+// The mock driver numbers updates from a millisecond timestamp. Real Telegram
+// IDs are far smaller, so a smaller ID means another bot wrote part of the history.
+const mockUpdateFloor = int64(1_000_000_000_000)
 
 const telegramOwnerDB = "AIPAY_IAM_TELEGRAM_BOTS_DATABASE_URL"
 
@@ -27,6 +32,8 @@ func adoptLegacyBots(owner ownerCommand) {
 		require(r.Resolution == "unresolved", "IAM refused Telegram adoption for "+r.Role+": conflicting legacy resolution")
 		for _, n := range r.Rows {
 			if n > 0 {
+				require(r.MinOrder != nil && *r.MinOrder >= mockUpdateFloor,
+					"IAM key-zero history of "+r.Role+" is not only from the mock bot; run telegram-bots status and seal or adopt it by hand")
 				adoptLegacyRole(owner, r.Role, id)
 				break
 			}

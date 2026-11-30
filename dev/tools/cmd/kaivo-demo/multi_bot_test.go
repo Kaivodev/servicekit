@@ -48,8 +48,22 @@ func TestTelegramOwnerCeremony(t *testing.T) {
 	if len(calls) != 0 {
 		t.Fatal("empty stack adopted a bot")
 	}
+	mock, real := int64(1795860032523), int64(731200045)
 	for role := range ids {
 		status[role].Rows["updates"] = 1
+	}
+	for _, low := range []*int64{nil, &real} {
+		r := status[merchantBot]
+		r.MinOrder = low
+		status[merchantBot] = r
+		if reason := failureText(func() { adoptLegacyBots(owner) }); !strings.Contains(reason, "not only from the mock bot") || len(calls) != 0 {
+			t.Fatal("adopted history of another bot", reason)
+		}
+	}
+	for role := range ids {
+		r := status[role]
+		r.MinOrder = &mock
+		status[role] = r
 	}
 	adoptLegacyBots(owner)
 	adoptLegacyBots(owner)
@@ -356,7 +370,7 @@ test "$AIPAY_IAM_TELEGRAM_BOTS_DATABASE_URL" = fixture-owner
 test -z "${AIPAY_DATABASE_URL:-}"
 case "$*" in
   'telegram-bots status')
-    echo '[{"role":"merchant","resolution":"unresolved","key_zero_rows":{"heads":1}},{"role":"upstream","resolution":"unresolved","key_zero_rows":{"heads":0}}]' ;;
+    echo '[{"role":"merchant","resolution":"unresolved","key_zero_rows":{"heads":1},"min_order":1795860032523},{"role":"upstream","resolution":"unresolved","key_zero_rows":{"heads":0}}]' ;;
   'telegram-bots adopt --role merchant --bot-id 10001')
     echo adopted > ceremony
     echo '[{"role":"merchant","resolution":"adopted","adopted_bot_id":10001}]' ;;
