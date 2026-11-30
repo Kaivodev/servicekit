@@ -167,7 +167,9 @@ func TestNoticeEvidenceSelection(t *testing.T) {
 	p := message{ID: 2, Chat: merchantUser, Text: expected}
 	g := message{ID: 3, Chat: demoGroup, Text: expected}
 	rows := []message{{ID: 1, Chat: merchantUser, Text: "已收款\n平台单号 other"}, p, g}
-	selectRows := func(ms []message) map[int64]int64 { return noticeCopies(ms, "已收款", "12345", "abcde", expected) }
+	selectRows := func(ms []message) map[int64]int64 {
+		return noticeCopies(nil, ms, "\u5df2\u6536\u6b3e", "12345", "abcde", expected)
+	}
 	ids := selectRows(rows)
 	if len(ids) != 2 || ids[merchantUser] != 2 || ids[demoGroup] != 3 {
 		t.Fatal(ids)

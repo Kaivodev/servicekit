@@ -27,6 +27,7 @@ func validPublicHost(host string) bool {
 func (d *driver) loadOrigins(kube *kubeEnvironment) {
 	env := d.env("backend")
 	d.origins = readPortalOrigins(env)
+	d.managedTelegram = d.native() && env["AIPAY_TELEGRAM_MANAGED"] == "true"
 	poolFile := env["AIPAY_INGRESS_DOMAIN_POOL_FILE"]
 	if poolFile == "" {
 		return

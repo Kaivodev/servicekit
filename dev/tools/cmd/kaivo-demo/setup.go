@@ -144,7 +144,7 @@ func (d *driver) registration() {
 			d.evidence("payment_key_id", paymentKey)
 		})
 	}
-	if d.poolPublicAddr != "" {
+	if d.poolPublicAddr != "" || d.managedTelegram {
 		for _, n := range approvers {
 			d.liveStep("Backend 审批登记 "+n, func() {
 				kid, _, _ := d.registerApprovalKey("backend", n)

@@ -102,7 +102,7 @@ var kmsServices = map[string]struct {
 	"payment": {registries: []string{"payment.jwks"}},
 	"backend": {
 		inputs:       backendInputs,
-		sealingFiles: map[string]string{"cookie-keys.json": "cookie"},
+		sealingFiles: map[string]string{"cookie-keys.json": "cookie", "telegram-keys.json": "telegram"},
 	},
 	"reconciliation": {
 		registries:   []string{"reconciliation.jwks"},

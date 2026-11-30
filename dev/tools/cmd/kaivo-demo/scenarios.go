@@ -725,13 +725,15 @@ func (d *driver) run(s string) {
 	}
 	if s == domainPoolScenario {
 		require(d.poolPublicAddr != "", "domain-pool requires native prepare or demo-config --domain-pool")
+	}
+	if s == domainPoolScenario || isMultiBot(s) {
 		// Keep the same private write checkpoints until restoration succeeds.
-		run := d.value("domain-pool/run", id)
+		run := d.value(s+"/run", id)
 		if d.read("finished/"+s+"/"+run, &complete) && complete {
 			run = id()
 			d.history.Started = time.Now().UTC().Format(time.RFC3339)
 			d.history.Steps = nil
-			d.put("domain-pool/run", run)
+			d.put(s+"/run", run)
 		}
 		d.scope = s + "/" + run
 	}
@@ -744,6 +746,10 @@ func (d *driver) run(s string) {
 			d.disableLiveEPay()
 		}
 		return
+	}
+
+	if !isMultiBot(s) && !isLedgerScenario(s) {
+		d.selectRoleBots()
 	}
 	if isLedgerScenario(s) {
 		d.liveStep("Ledger staff sessions", func() {
@@ -760,7 +766,7 @@ func (d *driver) run(s string) {
 				d.login(n)
 			}
 		})
-	} else if upstreamScenarios[s] == nil {
+	} else if upstreamScenarios[s] == nil && !isMultiBot(s) {
 		d.orderSessions(s)
 	}
 	scenarios[s](d)

@@ -874,3 +874,30 @@ func TestKMSImportRejectsInvalidExports(t *testing.T) {
 	}
 	expectFailure(t)
 }
+
+func TestBackendTelegramKMSExport(t *testing.T) {
+	setupKubectl(t)
+	spec := businessTestSpec()
+	entry := spec.Services["backend"]
+	cookie := entry.Sealing[0]
+	entry.Sealing = append(entry.Sealing, sealingSpec{"telegram", strings.Replace(cookie.KEK, "cookie", "telegram", 1), "telegram-keys.json"})
+	spec.Services["backend"] = entry
+	dir, _ := exportedDir(t, spec)
+	m, err := loadKMSDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := m.wrapped["backend"]
+	if !validWrappedFile(files[cookie.File], "backend", "cookie") || !validWrappedFile(files["telegram-keys.json"], "backend", "telegram") || validWrappedFile(files["telegram-keys.json"], "backend", "cookie") {
+		t.Fatal("incorrect backend sealing purposes")
+	}
+	current := generate(t, nil, testTime)
+	if current[backendInputs].Data["telegram-keys.json"] != files["telegram-keys.json"] {
+		t.Fatal("staging input lost the wrapped Telegram key")
+	}
+	previous := cloneCluster(current)
+	delete(previous[backendInputs].Data, "telegram-keys.json")
+	if !reflect.DeepEqual(generate(t, previous, testTime.Add(time.Hour)), current) {
+		t.Fatal("adding the Telegram key changed existing seed materials")
+	}
+}

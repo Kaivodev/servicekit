@@ -31,8 +31,14 @@ func accountNoticeText(s string) bool {
 func (d *driver) ensureGroup() {
 	d.liveStep("核对本人群绑定", func() {
 		bindings := func() []object {
+			pin := ""
+			args := []any{d.required("merchant-account"), merchantUser, demoGroup}
+			if bot, managed := d.roleBots[merchantBot]; managed {
+				pin = " AND bot_key=(SELECT bot_key FROM iam_telegram_bots WHERE bot_id=$4 AND bot_namespace='merchant')"
+				args = append(args, bot.number())
+			}
 			return d.rows("iam", "iam_group_bindings", `SELECT account_id,telegram_user_id,group_chat_id FROM iam_group_bindings
-            WHERE account_id=$1 AND telegram_user_id=$2 AND group_chat_id=$3 AND invalidated_at IS NULL`, d.required("merchant-account"), merchantUser, demoGroup)
+            WHERE account_id=$1 AND telegram_user_id=$2 AND group_chat_id=$3 AND bot_namespace='merchant' AND invalidated_at IS NULL`+pin, args...)
 		}
 		rows := bindings()
 		if len(rows) == 0 {
@@ -46,13 +52,17 @@ func (d *driver) ensureGroup() {
 	})
 }
 
-func noticeCopies(messages []message, heading, trade, number, expected string) map[int64]int64 {
+func noticeCopies(senders map[int64]string, messages []message, heading, trade, number, expected string) map[int64]int64 {
 	copies := map[int64]int64{}
 	for _, m := range messages {
 		if !strings.HasPrefix(m.Text, heading+"\n") || !(strings.Contains(m.Text, trade) || strings.Contains(m.Text, number)) {
 			continue
 		}
-		require(botName(m.Bot) == merchantBot && (m.Chat == merchantUser || m.Chat == demoGroup), "merchant notice sent by unexpected bot or to unexpected chat")
+		sender := senders[m.Chat]
+		if sender == "" {
+			sender = merchantBot
+		}
+		require(botName(m.Bot) == sender && (m.Chat == merchantUser || m.Chat == demoGroup), "merchant notice sent by unexpected bot or to unexpected chat")
 		require(m.Text == expected && !m.Deleted && m.Document == nil, "notice differs from original order")
 		require(copies[m.Chat] == 0, "duplicate account notice for this order and chat")
 		copies[m.Chat] = m.ID
@@ -61,7 +71,7 @@ func noticeCopies(messages []message, heading, trade, number, expected string) m
 }
 
 func (d *driver) deliveries(event object) []object {
-	return d.rows("backend", "telegram_notice_deliveries", `SELECT d.bot,d.event_id,i.sequence,i.event_type,d.chat_id,d.status,d.attempts FROM telegram_notice_deliveries d
+	return d.rows("backend", "telegram_notice_deliveries", `SELECT d.bot,to_jsonb(d)->>'via_bot_id' AS sender,d.event_id,i.sequence,i.event_type,d.chat_id,d.status,d.attempts FROM telegram_notice_deliveries d
         JOIN telegram_notice_inbox i USING(event_id) WHERE i.stream='payment.account_notices' AND i.event_id=$1 AND i.sequence=$2
         AND i.event_type=$3 AND i.status='applied' ORDER BY chat_id`, str(event, "event_id"), num(event, "sequence"), str(event, "event_type"))
 }
@@ -95,9 +105,19 @@ func (t tradeRun) notice(kind, heading, expected string) {
 		} // inserted, awaiting the payment sequencer
 		rows := d.deliveries(event)
 		d.evidence(kind+"_deliveries", rows)
-		copies := noticeCopies(d.messages(), heading, trade, t.number, expected)
+		if !sentToBoth(rows) {
+			return false
+		}
+		senders := map[int64]string{}
+		for _, r := range rows {
+			require(r["bot"] == merchantBot, "incorrect delivery role")
+			if id, ok := r["sender"].(string); ok {
+				senders[num(r, "chat_id")] = botName(id)
+			}
+		}
+		copies := noticeCopies(senders, d.messages(), heading, trade, t.number, expected)
 		d.evidence(kind+"_message_ids", copies)
-		if !sentToBoth(rows) || len(copies) != 2 {
+		if len(copies) != 2 {
 			return false
 		}
 		d.evidence(kind+"_text", expected)

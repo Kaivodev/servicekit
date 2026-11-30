@@ -278,7 +278,9 @@ class Configuration(unittest.TestCase):
                 digest = hashlib.sha256()
                 for path in sorted((root / "env").iterdir()):
                     original = b"".join(line for line in path.read_bytes().splitlines(keepends=True)
-                                        if not line.startswith((b"AIPAY_TELEGRAM_UPSTREAM_", b"AIPAY_PAYMENT_SELLER_NOTICES_ENABLED=",
+                                        if not line.startswith((b"AIPAY_TELEGRAM_MANAGED=", b"AIPAY_TELEGRAM_WEBHOOK_BASE_URL=",
+                                                                b"AIPAY_TELEGRAM_LOCAL_KEY_FILE=", b"AIPAY_TELEGRAM_APPROVAL_ENVIRONMENT=",
+                                                                b"AIPAY_BACKEND_APPROVAL_", b"AIPAY_TELEGRAM_UPSTREAM_", b"AIPAY_PAYMENT_SELLER_NOTICES_ENABLED=",
                                                                 b"AIPAY_PAYMENT_SELLER_LOW_INVENTORY_NOTICE_INTERVAL=")))
                     digest.update(path.name.encode() + b"\0" + original.replace(os.fsencode(root), b"STATE") + b"\0")
                 self.assertEqual(digest.hexdigest(), expected)
@@ -333,7 +335,7 @@ class Configuration(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cfg.local_domain_pool(root, backend | overrides)
 
-    def test_native_registry_uses_backend_owner_only_in_pool_mode(self):
+    def test_native_registry_uses_backend_owner_for_pool_or_managed_bots(self):
         # Drive the real setup entry point against offline executable fixtures.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -392,7 +394,8 @@ else:
                     state["step/setup/审批登记 " + name] = {"status": "ok"}
             cfg.dump(root / "demo/state.json", state)
             setup = [driver, root, cfg.LIBRARY, "setup", "registry"]
-            for pool in (False, True, True):
+            for pool, managed in ((False, False), (False, True), (True, True)):
+                backend["AIPAY_TELEGRAM_MANAGED"] = str(managed).lower()
                 if pool:
                     # The driver reads the pool file named in backend.env, as backend does.
                     pool_file = root / "inputs/backend/domain-pool.json"
@@ -405,8 +408,8 @@ else:
                 subprocess.run(setup, cwd=root, env=os.environ | {"AIPAY_DEMO_TARGET": "native"},
                                check=True, stdout=subprocess.PIPE)
                 fixture = root / "demo/backend-fixture.json"
-                self.assertEqual(fixture.exists(), pool)
-                if pool:
+                self.assertEqual(fixture.exists(), pool or managed)
+                if pool or managed:
                     self.assertEqual([r["key_id"] for r in json.loads(fixture.read_bytes())], ["approver1", "approver2"])
 
     def test_stack_config_runs_alone(self):
@@ -610,6 +613,51 @@ else:
         self.assertEqual(envs["backend"]["AIPAY_ACCOUNT_NOTICES_PULL_INTERVAL"], "1s")
         self.assertEqual(envs["ledger"]["AIPAY_LEDGER_REPORT_KEY_FILE"], str(inputs / "report.pem"))
         self.assertEqual(envs["ledger"]["AIPAY_LEDGER_REPORT_KEY_ID"], "ledger-report-dev")
+
+    def test_upstream_token_upgrade_preserves_configured_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = "AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE"
+            path = root / "inputs/backend/upstream-bot-token"
+            for existing in ({key: str(path.with_name("mounted-token"))},
+                             {"AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN": "10002:fake-local-fixture"}):
+                added = cfg.telegram_settings(root, "backend", False, existing, cfg.write)
+                self.assertNotIn(key, added)
+                self.assertFalse(path.exists())
+            with self.assertRaisesRegex(ValueError, "restore the configured"):
+                cfg.telegram_settings(root, "backend", False, {key: str(path)}, cfg.write)
+            self.assertFalse(path.exists())
+
+    def test_managed_telegram_key_upgrade(self):
+        for compose in (False, True):
+            with self.subTest(compose=compose), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                env = {"AIPAY_PLATFORM_ORIGIN": "https://ops.example.test"}
+                settings = cfg.managed_telegram_settings(root, compose, env)
+                key = root / "inputs/backend/telegram.key"
+                original = key.read_bytes()
+                self.assertEqual(len(original), 32)
+                self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(settings["AIPAY_TELEGRAM_MANAGED"], "true")
+                self.assertEqual(settings["AIPAY_TELEGRAM_WEBHOOK_BASE_URL"], "https://merchant.aipay.test")
+                self.assertEqual(settings["AIPAY_TELEGRAM_APPROVAL_ENVIRONMENT"], "local")
+                self.assertEqual(settings["AIPAY_BACKEND_APPROVAL_RP_ID"], "ops.example.test")
+                self.assertEqual(settings["AIPAY_BACKEND_APPROVAL_ORIGINS"], env["AIPAY_PLATFORM_ORIGIN"])
+                mount = Path("/run/kaivo/inputs") if compose else key.parent
+                self.assertEqual(settings["AIPAY_TELEGRAM_LOCAL_KEY_FILE"], str(mount / key.name))
+                self.assertEqual(cfg.managed_telegram_settings(root, compose, env), settings)
+                self.assertEqual(cfg.managed_telegram_settings(root, compose, env | settings), {})
+                self.assertEqual(key.read_bytes(), original)
+                pool = {"AIPAY_INGRESS_DOMAIN_POOL_FILE": str(mount / "pool.json")}
+                cfg.dump(key.parent / "pool.json", {"environment": "fixture"})
+                self.assertEqual(cfg.managed_telegram_settings(root, compose, env | pool)
+                                 ["AIPAY_TELEGRAM_APPROVAL_ENVIRONMENT"], "fixture")
+                with self.assertRaisesRegex(ValueError, "conflicts"):
+                    cfg.managed_telegram_settings(root, compose, env | settings | pool)
+                key.unlink()
+                with self.assertRaisesRegex(ValueError, "restore the original"):
+                    cfg.managed_telegram_settings(root, compose, env | settings)
+                self.assertFalse(key.exists())
 
     def test_demo_config_upgrade_and_key_reuse(self):
         for compose in (False, True):

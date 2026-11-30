@@ -289,6 +289,8 @@ func botError(w http.ResponseWriter, code int, description string, retryAfter in
 
 func (fault webhookFault) rejectSend(w http.ResponseWriter, chat int64) bool {
 	switch {
+	case fault.RejectSendToken:
+		botError(w, 401, "Unauthorized", 0)
 	case slices.Contains(fault.BlockedChats, chat):
 		botError(w, 403, "Forbidden: bot was blocked by the user", 0)
 	case slices.Contains(fault.UnknownChats, chat):

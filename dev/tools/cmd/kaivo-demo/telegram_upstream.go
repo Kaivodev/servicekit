@@ -69,22 +69,23 @@ func (d *driver) bindingCode() string {
 	d.login("seller")
 	r := d.browser("seller").api("POST", bindingPath+"-code", id(), object{"totp_code": d.freshTOTP("seller")})
 	code := str(r, "binding_code")
-	require(str(r, "bot_username") == upstreamUsername && str(r, "deep_link") == "https://t.me/"+upstreamUsername+"?start="+code, "unexpected upstream binding link")
-	d.put("upstream/binding-username", upstreamUsername)
-	d.evidence("binding_code_bot_username", upstreamUsername)
+	username := d.roleBot(upstreamBot).username
+	require(str(r, "bot_username") == username && str(r, "deep_link") == "https://t.me/"+username+"?start="+code, "unexpected upstream binding link")
+	d.put("upstream/binding-username", username)
+	d.evidence("binding_code_bot_username", username)
 	return code
 }
 func (d *driver) bindSeller(checkMerchant bool) string {
 	code := d.bindingCode()
 	if checkMerchant {
 		reply := d.probeBot(merchantBot, sellerUser, sellerUser, func() string { return "/bind " + code })
-		require(reply.Text == "请将绑定码发送到上游 bot @"+upstreamUsername+"。" && !d.sellerBound(), "merchant bot accepted or misdirected an upstream binding code")
+		require(reply.Text == "\u8bf7\u5c06\u7ed1\u5b9a\u7801\u53d1\u9001\u5230\u4e0a\u6e38 bot @"+d.roleBot(upstreamBot).username+"\u3002" && !d.sellerBound(), "merchant bot accepted or misdirected an upstream binding code")
 	}
-	require(d.sellerCommand(sellerUser, "/start "+code) == "绑定已完成" && d.sellerBound(), "seller upstream binding failed")
+	require(strings.HasPrefix(d.sellerCommand(sellerUser, "/start "+code), "\u7ed1\u5b9a\u5df2\u5b8c\u6210") && d.sellerBound(), "seller upstream binding failed")
 	return code
 }
 func (d *driver) setupUpstreamBinding() {
-	if !upstreamEnabled(d.env("backend")) {
+	if !d.hasUpstreamBot() {
 		d.evidence("skipped", "The upstream bot is disabled.")
 		return
 	}
@@ -101,7 +102,7 @@ func (d *driver) unbindSellerPortal() {
 }
 
 func (d *driver) requireUpstream() {
-	require(upstreamEnabled(d.env("backend")), "enable AIPAY_TELEGRAM_UPSTREAM_ENABLED for this scenario")
+	require(d.hasUpstreamBot(), "enable AIPAY_TELEGRAM_UPSTREAM_ENABLED for this scenario")
 }
 
 // Read the Secret reference selected by the backend Deployment. Staging
@@ -111,4 +112,81 @@ func (k *kubeEnvironment) upstreamWebhookSecret(ns string) string {
 	ref := strings.Fields(string(k.kubectl(nil, ns, "get", "deployment", "backend", "-o", "jsonpath="+selector)))
 	require(len(ref) == 2, "backend Deployment must reference an upstream webhook Secret")
 	return string(k.field(ns, "secret", ref[0], ref[1]))
+}
+
+// Select the same healthy default (or oldest active fallback) as backend.
+// Env-only deployments have no registry rows. Physical bot IDs in saved
+// deliveries keep their original destination across a subsequent role change.
+func (d *driver) selectRoleBots() {
+	if !d.managedTelegram {
+		return
+	}
+	d.roleBots = make(map[string]demoBot)
+	for _, role := range []string{merchantBot, upstreamBot} {
+		var selected object
+		var oldest time.Time
+		rows := d.botList(role)
+		if len(rows) == 0 {
+			continue
+		}
+		d.roleBots[role] = demoBot{role: role}
+		for _, v := range rows {
+			r := obj(v)
+			if r["health"] != "healthy" || r["state"] != "active" {
+				continue
+			}
+
+			if r["is_default"] == true {
+				selected = r
+				break
+			}
+			// List order is bot ID. Match the manager's active-since ordering
+			// even when a bot has rotated a secret or has been re-enabled.
+			detail := obj(d.botGet("/" + str(r, "bot_id")))
+			var since time.Time
+			for _, v := range ingressList(detail["history"]) {
+				version := obj(v)
+				if version["state"] != "active" {
+					break
+				}
+				at, err := time.Parse(time.RFC3339Nano, str(version, "changed_at"))
+				check(err)
+				since = at
+			}
+			if selected == nil || since.Before(oldest) {
+				selected, oldest = r, since
+			}
+		}
+		if selected != nil {
+			d.roleBots[role] = demoBot{str(selected, "bot_id"), role, str(selected, "username")}
+		}
+	}
+}
+
+func (d *driver) roleBot(role string) demoBot {
+	if b, ok := d.roleBots[role]; ok {
+		return b
+	}
+	if role == upstreamBot {
+		return bootstrapUpstream
+	}
+	return bootstrapMerchant
+}
+func (d *driver) roleBotName(name string) string {
+	if name == "" || name == merchantBot || name == upstreamBot {
+		b := d.roleBot(botName(name))
+		require(b.id != "", "no healthy managed "+b.role+" bot")
+		return botName(b.id)
+	}
+	return botName(name)
+}
+func (d *driver) hasUpstreamBot() bool {
+	if bot, managed := d.roleBots[upstreamBot]; managed {
+		return bot.id != ""
+	}
+	return upstreamEnabled(d.env("backend"))
+}
+func (d *driver) upstreamDelivery(name string) bool {
+	bot, ok := d.roleBots[upstreamBot]
+	return name == upstreamBot || ok && bot.id != "" && name == bot.id
 }

@@ -166,6 +166,7 @@ func (d *driver) removeBot(id int64) {
 type webhookFault struct {
 	WrongURL        bool    `json:"wrong_url,omitempty"`
 	DropChatMember  bool    `json:"drop_chat_member,omitempty"`
+	RejectSendToken bool    `json:"reject_send_token,omitempty"`
 	Banned          bool    `json:"banned,omitempty"`
 	BlockedChats    []int64 `json:"blocked_chats,omitempty"`
 	UnknownChats    []int64 `json:"unknown_chats,omitempty"`

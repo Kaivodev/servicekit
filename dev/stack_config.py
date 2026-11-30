@@ -486,15 +486,57 @@ def telegram_settings(root, service, compose, existing, write):
     if service != "backend":
         return {}
     token = root / "inputs/backend/upstream-bot-token"
-    if not token.exists():
-        token.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write(token, "10002:" + secrets.token_urlsafe(32))
     inputs = Path("/run/kaivo/inputs") if compose else token.parent
+    file_key = "AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE"
     defaults = {"AIPAY_TELEGRAM_UPSTREAM_ENABLED": "true",
-                "AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE": str(inputs / token.name),
                 "AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_URL": "https://merchant.aipay.test/telegram/upstream/webhook"}
+    if existing.get(file_key) == str(inputs / token.name) and not token.is_file():
+        raise ValueError("restore the configured upstream bot token from the stack backup")
+    if file_key not in existing and not existing.get("AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN"):
+        if not token.exists():
+            token.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write(token, "10002:" + secrets.token_urlsafe(32))
+        defaults[file_key] = str(inputs / token.name)
     if "AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET" not in existing:
         defaults["AIPAY_TELEGRAM_UPSTREAM_WEBHOOK_SECRET"] = secrets.token_urlsafe(32)
+    return {k: v for k, v in defaults.items() if k not in existing}
+
+
+def managed_telegram_settings(root, compose, existing):
+    directory = root / "inputs/backend"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mount = Path("/run/kaivo/inputs") if compose else directory
+    origin = existing.get("AIPAY_PLATFORM_ORIGIN", "https://admin.aipay.test")
+    defaults = {"AIPAY_TELEGRAM_MANAGED": "true",
+                "AIPAY_TELEGRAM_WEBHOOK_BASE_URL": "https://merchant.aipay.test",
+                "AIPAY_BACKEND_APPROVAL_RP_ID": urlsplit(origin).hostname,
+                "AIPAY_BACKEND_APPROVAL_ORIGINS": origin}
+    pool = existing.get("AIPAY_INGRESS_DOMAIN_POOL_FILE")
+    environment = "local"
+    if pool:
+        path = directory / Path(pool).relative_to(mount) if compose else root / pool
+        environment = json.loads(path.read_bytes())["environment"]
+    if existing.get("AIPAY_TELEGRAM_APPROVAL_ENVIRONMENT", environment) != environment:
+        raise ValueError("existing Telegram approval environment conflicts with the local stack")
+    defaults["AIPAY_TELEGRAM_APPROVAL_ENVIRONMENT"] = environment
+
+    if not existing.get("AIPAY_TELEGRAM_KEYS_FILE"):
+        configured = existing.get("AIPAY_TELEGRAM_LOCAL_KEY_FILE")
+        path = directory / "telegram.key"
+        if configured:
+            path = directory / Path(configured).relative_to(mount) if compose else root / configured
+        elif not path.exists():
+            # Publish a complete 0600 key exactly once, including concurrent upgrades.
+            with tempfile.NamedTemporaryFile(dir=directory) as key:
+                key.write(secrets.token_bytes(32))
+                key.flush()
+                try:
+                    os.link(key.name, path)
+                except FileExistsError:
+                    pass
+        if path.is_symlink() or not path.is_file() or path.stat().st_size != 32 or path.stat().st_mode & 0o777 != 0o600:
+            raise ValueError("invalid local Telegram key; restore the original 32-byte private file")
+        defaults["AIPAY_TELEGRAM_LOCAL_KEY_FILE"] = str(mount / path.name)
     return {k: v for k, v in defaults.items() if k not in existing}
 
 
@@ -569,6 +611,8 @@ def upgrade_demo(root, compose=False, *, domain_pool=False):
         previous = read_env(path)
         values = previous.copy()
         local_domain_pool(root, values)
+        values.update(telegram_settings(root, "backend", compose, values, write))
+        values.update(managed_telegram_settings(root, compose, values))
         upgrade_routes(root)
         if values != previous:
             save_env(path, values, mode=path.stat().st_mode & 0o777)
@@ -615,6 +659,11 @@ def upgrade_demo(root, compose=False, *, domain_pool=False):
         if svc == "payment" and values.get("AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"):
             del additions["AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"]
         settings = demo_settings(root, svc, compose)
+        if svc == "backend":
+            for key in ("AIPAY_TELEGRAM_KEY_MESSAGE_TTL", "AIPAY_TELEGRAM_MONITOR_INTERVAL"):
+                if key in values:
+                    del additions[key]
+            settings.update(managed_telegram_settings(root, compose, values))
         settings.update(telegram_settings(root, svc, compose, values, write))
         if svc == "ledger":
             for name in ("AIPAY_LEDGER_REPORT_KEY_ID", "AIPAY_LEDGER_REPORT_KEY_FILE"):
@@ -746,6 +795,8 @@ def prepare(root, admin, cache, queue, compose=False, *, domain_pool=False):
             env = {"AIPAY_" + k: str(v) for k, v in values.items()}
             if svc == "backend" and domain_pool:
                 local_domain_pool(root, env)
+            if svc == "backend":
+                env.update(managed_telegram_settings(root, compose, env))
             env.update(telegram_settings(root, svc, compose, env, write))
             for name, peer in GATEWAYS.items():
                 if peer == svc:

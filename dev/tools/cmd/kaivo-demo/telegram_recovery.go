@@ -50,7 +50,7 @@ func parseBotApplication(line, why string) botApplication {
 
 // Use a fresh update for each read. A cached absence cannot authorize a retry.
 func (d *driver) queryBot(t delivery, command, why string) message {
-	q := d.newBotDelivery(t.Bot, t.User, t.Chat, func() string { return command })
+	q := d.newPhysicalDelivery(t.Bot, t.User, t.Chat, func() string { return command })
 	d.postTelegram(d.env("backend"), q, nil)
 	replies := d.deliveryReplies(q)
 	require(len(replies) > 0, why+": missing read-only reply")
@@ -67,7 +67,7 @@ func (d *driver) queryBot(t delivery, command, why string) message {
 }
 
 func (d *driver) checkExpiredDelivery(label string, t delivery) (message, bool) {
-	if t.Bot == upstreamBot {
+	if t.Role == upstreamBot || d.upstreamDelivery(t.Bot) {
 		return d.reconcileChannelDelivery(t)
 	}
 	fields := strings.Fields(t.Command)

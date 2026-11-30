@@ -31,30 +31,31 @@ const upstreamHelpHeading = "上游 bot 命令\n"
 
 func (d *driver) twoBots() {
 	env := d.env("backend")
-	merchantRoute, merchantSecret := webhookSettings(env, merchantBot)
-	upstreamRoute, upstreamSecret := webhookSettings(env, upstreamBot)
+	fallback := func() map[string]string { return env }
+	merchant := d.botWebhookTarget(d.roleBotName(merchantBot), fallback)
+	upstream := d.botWebhookTarget(d.roleBotName(upstreamBot), fallback)
 	d.step("Bot credentials and update isolation", func() {
 		if d.native() {
-			d.clearWebhookFault(upstreamBot)
+			d.clearWebhookFault(d.roleBotName(upstreamBot))
 		}
 		d.setupUpstreamBinding()
 		// A pre-bound installation may predate the driver's proof of issuance.
 		var username string
-		if !d.read("upstream/binding-username", &username) {
+		if !d.read("upstream/binding-username", &username) || username != d.roleBot(upstreamBot).username {
 			d.unbindSellerPortal()
 			d.bindSeller(false)
 		}
-		require(d.required("upstream/binding-username") == upstreamUsername, "binding code names the wrong bot")
-		d.evidence("binding_code_bot_username", upstreamUsername)
-		command := func() string { return "/help" }
+		require(d.required("upstream/binding-username") == d.roleBot(upstreamBot).username, "binding code names the wrong bot")
+		d.evidence("binding_code_bot_username", d.roleBot(upstreamBot).username)
+		command := func() string { return "/demo_unknown" }
 		m := d.newBotDelivery(merchantBot, sellerUser, sellerUser, command)
 		u := d.newBotDelivery(upstreamBot, sellerUser, sellerUser, command)
 		m.ID = max(m.ID, u.ID)
 		u.ID, u.Date = m.ID, m.Date
-		d.put("update_id", m.ID)
-		d.put("upstream/update_id", u.ID)
-		require(d.postWebhook(merchantRoute, upstreamSecret, m, nil) == 401, "merchant webhook accepted upstream secret")
-		require(d.postWebhook(upstreamRoute, merchantSecret, u, nil) == 401, "upstream webhook accepted merchant secret")
+		d.put(botCounter(m.Bot), m.ID)
+		d.put(botCounter(u.Bot), u.ID)
+		require(d.sendDeliveryUpdate(webhookTarget{merchant.route, merchant.host, upstream.secret}, m, nil) == 401, "merchant webhook accepted upstream secret")
+		require(d.sendDeliveryUpdate(webhookTarget{upstream.route, upstream.host, merchant.secret}, u, nil) == 401, "upstream webhook accepted merchant secret")
 		d.postTelegram(env, m, nil)
 		d.postTelegram(env, u, nil)
 		mr, ur := d.deliveryReplies(m), d.deliveryReplies(u)
@@ -72,12 +73,12 @@ func (d *driver) twoBots() {
 			d.evidence("skipped", "Webhook fault injection requires the native fixture directory.")
 			return
 		}
-		d.setWebhookFault(upstreamBot, webhookFault{DropChatMember: true})
-		defer d.clearWebhookFault(upstreamBot)
+		d.setWebhookFault(d.roleBotName(upstreamBot), webhookFault{DropChatMember: true})
+		defer d.clearWebhookFault(d.roleBotName(upstreamBot))
 		probe := func(want int) {
 			d.waitFor("upstream webhook monitor", 30*time.Second, func() bool {
 				t := d.newBotDelivery(upstreamBot, sellerUser, sellerUser, func() string { return "/help" })
-				code := d.postWebhook(upstreamRoute, upstreamSecret, t, nil)
+				code := d.sendDeliveryUpdate(upstream, t, nil)
 				if code == 200 && want == 200 {
 					replies := d.deliveryReplies(t)
 					return len(replies) == 1 && strings.HasPrefix(replies[0].Text, upstreamHelpHeading)
@@ -87,8 +88,8 @@ func (d *driver) twoBots() {
 			})
 		}
 		probe(503)
-		require(d.probeBot(merchantBot, merchantUser, merchantUser, func() string { return "/help" }).Text == "尚未开放", "merchant bot paused with upstream bot")
-		d.clearWebhookFault(upstreamBot)
+		require(d.probeBot(merchantBot, merchantUser, merchantUser, func() string { return "/demo_unknown" }).Text == "\u5c1a\u672a\u5f00\u653e", "merchant bot paused with upstream bot")
+		d.clearWebhookFault(d.roleBotName(upstreamBot))
 		probe(200)
 		d.evidence("upstream_http_status", []int{503, 200})
 	})
@@ -113,7 +114,7 @@ func (d *driver) upstreamBotBind() {
 	d.step("Private bot unbind and rebind", func() {
 		if d.sellerBound() {
 			d.startUpstreamSession()
-			require(d.sellerCommand(sellerUser, "/unbind") == "已解绑", "private unbind failed")
+			require(strings.HasPrefix(d.sellerCommand(sellerUser, "/unbind"), "\u5df2\u89e3\u7ed1"), "private unbind failed")
 		}
 		require(!d.sellerBound(), "private unbind left a portal binding")
 		d.bindSeller(false)

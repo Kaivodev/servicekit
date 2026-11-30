@@ -41,7 +41,7 @@ func (d *driver) reconcileChannelDelivery(t delivery) (message, bool) {
 		return message{}, false
 	}
 	require(len(rows) == 1 && rows[0]["source"] == "upstream_bot" && fact["seller_online"] == online && num(fact, "seller_online_version") == version+1, "pending channel command conflicts with its audit")
-	m := d.probeBot(upstreamBot, sellerUser, sellerUser, func() string { return "/channel " + channel })
+	m := d.queryBot(t, "/channel "+channel, "reconcile upstream channel")
 	require(channelReply(m.Text, channel, online, version+1), "channel query differs from committed command")
 	return m, true
 }

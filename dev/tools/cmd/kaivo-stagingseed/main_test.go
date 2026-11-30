@@ -269,18 +269,27 @@ func TestBootstrapAndReplay(t *testing.T) {
 		"POST /api/v1/platform/ledger/adjustments/requests":                    "ledger.adjustment.submit",
 		"POST /api/v1/platform/ledger/adjustments/approvals/:id/assertions":    "ledger.adjustment.approve",
 
-		"GET /api/v1/platform/ingress-domains":                             "backend.ingress_domain.read",
-		"GET /api/v1/platform/ingress-domains/:host":                       "backend.ingress_domain.read",
-		"GET /api/v1/platform/ingress-domains/:host/usage":                 "backend.ingress_domain.read",
-		"POST /api/v1/platform/ingress-domains/requests":                   "backend.ingress_domain.submit",
-		"POST /api/v1/platform/ingress-domains/:host/emergency":            "backend.ingress_domain.emergency",
-		"GET /api/v1/platform/ingress-assignments":                         "backend.ingress_domain.read",
-		"GET /api/v1/platform/ingress-assignments/:target_type/:target_id": "backend.ingress_domain.read",
-		"POST /api/v1/platform/ingress-assignments/requests":               "backend.ingress_domain.submit",
-		"GET /api/v1/platform/ingress-effective":                           "backend.ingress_domain.read",
-		"POST /api/v1/platform/ingress-domains/approvals/:id/assertions":   "backend.ingress_domain.approve",
-		"GET /api/v1/platform/approvals/backend":                           "backend.approval.read",
-		"GET /api/v1/platform/approvals/backend/:id":                       "backend.approval.read",
+		"GET /api/v1/platform/telegram-bots":                                "backend.telegram_bot.read",
+		"GET /api/v1/platform/telegram-bots/:bot_id":                        "backend.telegram_bot.read",
+		"GET /api/v1/platform/telegram-bots/:bot_id/impact":                 "backend.telegram_bot.read",
+		"POST /api/v1/platform/telegram-bots/requests":                      "backend.telegram_bot.submit",
+		"POST /api/v1/platform/telegram-bots/approvals/:id/assertions":      "backend.telegram_bot.approve",
+		"POST /api/v1/platform/telegram-bots/:bot_id/disable":               "backend.telegram_bot.emergency",
+		"POST /api/v1/platform/telegram-bots/:bot_id/retire":                "backend.telegram_bot.emergency",
+		"POST /api/v1/platform/telegram-bots/:bot_id/webhook/register":      "backend.telegram_bot.emergency",
+		"POST /api/v1/platform/telegram-bots/:bot_id/webhook/rotate-secret": "backend.telegram_bot.emergency",
+		"GET /api/v1/platform/ingress-domains":                              "backend.ingress_domain.read",
+		"GET /api/v1/platform/ingress-domains/:host":                        "backend.ingress_domain.read",
+		"GET /api/v1/platform/ingress-domains/:host/usage":                  "backend.ingress_domain.read",
+		"POST /api/v1/platform/ingress-domains/requests":                    "backend.ingress_domain.submit",
+		"POST /api/v1/platform/ingress-domains/:host/emergency":             "backend.ingress_domain.emergency",
+		"GET /api/v1/platform/ingress-assignments":                          "backend.ingress_domain.read",
+		"GET /api/v1/platform/ingress-assignments/:target_type/:target_id":  "backend.ingress_domain.read",
+		"POST /api/v1/platform/ingress-assignments/requests":                "backend.ingress_domain.submit",
+		"GET /api/v1/platform/ingress-effective":                            "backend.ingress_domain.read",
+		"POST /api/v1/platform/ingress-domains/approvals/:id/assertions":    "backend.ingress_domain.approve",
+		"GET /api/v1/platform/approvals/backend":                            "backend.approval.read",
+		"GET /api/v1/platform/approvals/backend/:id":                        "backend.approval.read",
 
 		"GET /api/v1/platform/orders/:order_id/risk-extensions":                                    "payment.risk_extension.read",
 		"POST /api/v1/platform/orders/:order_id/risk-extension-requests":                           "payment.risk_extension.submit",
@@ -322,8 +331,8 @@ func TestBootstrapAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkRoutes(decoded[[]map[string]any](t, string(portal)), 214)
-	checkRoutes(decoded[[]map[string]any](t, raw(t, c, iamInputs, "routes.json")), 226)
+	checkRoutes(decoded[[]map[string]any](t, string(portal)), 223)
+	checkRoutes(decoded[[]map[string]any](t, raw(t, c, iamInputs, "routes.json")), 235)
 	calls, err := os.ReadFile(os.Getenv("SEED_TEST_CALLS"))
 	if err != nil || !slices.Equal(strings.Fields(string(calls)), []string{business, ledger, recon, sim}) {
 		t.Fatal("wrong kubectl namespaces")

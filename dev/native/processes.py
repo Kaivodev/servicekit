@@ -186,7 +186,10 @@ def supervise(root, name):
         try:
             server.listen(4)
             server.settimeout(0.25)
-            child = subprocess.Popen(command(root, name), cwd=root, env=service_env(root, name))
+            env = service_env(root, name)
+            if name == "backend" and os.environ.get("KAIVO_DEMO_TELEGRAM_OFF") == "1":
+                env["AIPAY_TELEGRAM_MANAGED"] = "false"
+            child = subprocess.Popen(command(root, name), cwd=root, env=env)
             try:
                 write(pidfile, str(child.pid) + "\n")
                 while not stopping and child.poll() is None:
@@ -216,7 +219,7 @@ def supervise(root, name):
             endpoint.unlink(missing_ok=True)
 
 
-def start(root, name):
+def start(root, name, *, telegram_off=False):
     if request(name, "pid"):
         if health(root, name):
             return False
@@ -237,10 +240,13 @@ def start(root, name):
         raise RuntimeError("managed queue requires redis-server and redis-cli")
     Path(name + ".sock").unlink(missing_ok=True)
     # The supervisor receives only its service's settings and reads no PID to send a signal.
+    supervisor_env = {k: os.environ[k] for k in ("PATH", "LANG", "TZ", "TMPDIR") if k in os.environ}
+    if telegram_off:
+        supervisor_env["KAIVO_DEMO_TELEGRAM_OFF"] = "1"
     with (root / "logs" / name / "process.log").open("ab") as log:
         worker = subprocess.Popen([sys.executable, "-B", str(Path(__file__).with_name("stack.py")), "_run", name],
                                   cwd=root / "run", stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                                  env={k: os.environ[k] for k in ("PATH", "LANG", "TZ", "TMPDIR") if k in os.environ})
+                                  env=supervisor_env)
     try:
         until = time.monotonic() + 60
         while worker.poll() is None and time.monotonic() < until:

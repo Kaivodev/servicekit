@@ -35,6 +35,7 @@ func (d *driver) messages() []message {
 }
 
 type delivery struct {
+	Role                  string `json:",omitempty"`
 	Bot                   string `json:",omitempty"`
 	ID, After, Chat, User int64
 	Command               string
@@ -70,7 +71,7 @@ func (d *driver) deliverBot(bot, label string, user, chat int64, command func() 
 	pending := d.read(key, &t)
 	if pending && t.TOTPStep != 0 {
 		now := totpStep(time.Now())
-		if bot == upstreamBot || t.TOTPStep < now-iamTOTPSkewSteps || t.TOTPStep > now+iamTOTPSkewSteps {
+		if t.Role == upstreamBot || bot == upstreamBot || d.upstreamDelivery(t.Bot) || t.TOTPStep < now-iamTOTPSkewSteps || t.TOTPStep > now+iamTOTPSkewSteps {
 			// A crash can fall between the HTTP write and its checkpoint. Reconcile
 			// without reusing an upstream TOTP, or an expired merchant TOTP.
 			if msg, found := d.checkExpiredDelivery(label, t); found {
@@ -108,6 +109,10 @@ func (d *driver) newDelivery(user, chat int64, command func() string) delivery {
 	return d.newBotDelivery(merchantBot, user, chat, command)
 }
 func (d *driver) newBotDelivery(bot string, user, chat int64, command func() string) delivery {
+	return d.newPhysicalDelivery(d.roleBotName(bot), user, chat, command)
+}
+
+func (d *driver) newPhysicalDelivery(bot string, user, chat int64, command func() string) delivery {
 	bot = botName(bot)
 	counter := botCounter(bot)
 	var serial int64
@@ -118,6 +123,9 @@ func (d *driver) newBotDelivery(bot string, user, chat int64, command func() str
 	serial++
 	d.put(counter, serial)
 	t := delivery{Bot: bot, ID: serial, After: int64(len(d.messages())), Chat: chat, User: user}
+	if d.upstreamDelivery(bot) {
+		t.Role = upstreamBot
+	}
 	previous := d.commandTOTPStep
 	d.commandTOTPStep = &t.TOTPStep
 	defer func() { d.commandTOTPStep = previous }()
@@ -206,7 +214,7 @@ func (d *driver) postWebhook(route, secret string, t delivery, markSent func() e
 func (d *driver) sendDeliveryUpdate(target webhookTarget, t delivery, markSent func() error) int {
 	req := d.localWebhookRequest(target, t.update())
 	cmd := strings.Fields(t.Command)[0]
-	if cmd == "/start" && botName(t.Bot) == merchantBot {
+	if cmd == "/start" && !d.upstreamDelivery(t.Bot) {
 		d.queueStart(t.User)
 	}
 	label := target.route + " " + cmd
@@ -260,6 +268,23 @@ func (d *driver) bot(key, cmd string) string {
 
 const merchantActivationStep = "审核员审核与商户启用"
 
+func (d *driver) enrollBotTOTP(name, link string) {
+	token := capture(`^https://merchant\.aipay\.test/totp/enroll/([A-Za-z0-9_-]+)$`, link)
+	p := "/totp/enroll/" + token
+	b := d.browser("merchant")
+	code, page := b.http("GET", p, "/totp/enroll/{token}", "", nil, nil)
+	require(code == 200, "enrollment page rejected")
+	pageHTML := html.UnescapeString(string(page))
+	d.put("totp/"+name, qrSecret(standard(capture(`data:image/png;base64,([A-Za-z0-9+/=]+)`, pageHTML))))
+	v := url.Values{}
+	for _, k := range []string{"csrf", "enrollment_id", "completion_token"} {
+		v.Set(k, capture(`name="`+k+`" value="([^"]+)"`, pageHTML))
+	}
+	v.Set("code", d.freshTOTP(name))
+	code, page = b.http("POST", p, "/totp/enroll/{token}", "application/x-www-form-urlencoded", form(v), nil)
+	require(code == 200 && strings.Contains(string(page), "TOTP \u7ed1\u5b9a\u5df2\u5b8c\u6210"), "IAM TOTP confirmation refused")
+}
+
 func (d *driver) merchant() {
 	d.step("Telegram 注册", func() {
 		s := d.bot("start", "/start")
@@ -267,20 +292,7 @@ func (d *driver) merchant() {
 	})
 	d.step("商户浏览器 TOTP", func() {
 		link := d.bot("enroll", "/totp")
-		token := capture(`^https://merchant\.aipay\.test/totp/enroll/([A-Za-z0-9_-]+)$`, link)
-		p := "/totp/enroll/" + token
-		b := d.browser("merchant")
-		code, page := b.http("GET", p, "/totp/enroll/{token}", "", nil, nil)
-		require(code == 200, "enrollment page rejected")
-		pageHTML := html.UnescapeString(string(page))
-		d.put("totp/merchant", qrSecret(standard(capture(`data:image/png;base64,([A-Za-z0-9+/=]+)`, pageHTML))))
-		v := url.Values{}
-		for _, k := range []string{"csrf", "enrollment_id", "completion_token"} {
-			v.Set(k, capture(`name="`+k+`" value="([^"]+)"`, pageHTML))
-		}
-		v.Set("code", d.freshTOTP("merchant"))
-		code, page = b.http("POST", p, "/totp/enroll/{token}", "application/x-www-form-urlencoded", form(v), nil)
-		require(code == 200 && strings.Contains(string(page), "TOTP 绑定已完成"), "IAM TOTP confirmation refused")
+		d.enrollBotTOTP("merchant", link)
 	})
 	d.step("商户账户与业务", func() {
 		bal := d.bot("account", "/balance")

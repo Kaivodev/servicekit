@@ -69,6 +69,12 @@ func TestBackendRequestContracts(t *testing.T) {
 		t.Error("missing forced-close view")
 	}
 	for p, fields := range map[string]string{
+		"platform/telegram-bots/requests":                                "action role bot_id token expected_control_version reason",
+		"platform/telegram-bots/{bot_id}/disable":                        "expected_control_version reason",
+		"platform/telegram-bots/{bot_id}/retire":                         "expected_control_version reason",
+		"platform/telegram-bots/{bot_id}/webhook/register":               "expected_control_version reason",
+		"platform/telegram-bots/{bot_id}/webhook/rotate-secret":          "expected_control_version reason",
+		"platform/telegram-bots/approvals/{id}/assertions":               "assertion",
 		"platform/orders/{order_id}/forced-close-requests":               "expected_control_version reason",
 		"platform/orders/{order_id}/refunds":                             "escrow_reservation_id expected_control_version reason",
 		"platform/refunds/{id}/failure-requests":                         "reason",
@@ -88,7 +94,7 @@ func TestBackendRequestContracts(t *testing.T) {
 	for _, p := range []string{"channel-accounts", "payment-methods", "risk-policies", "verification/accounts", "plugins", "plugin-enables", "pricing-versions", "verification/plugins", "verification/enables", "dispute-rulings", "forced-closes", "seller-refund-reviews", "seller-refund-failures"} {
 		check("platform/"+p+"/approvals/{id}/assertions", "assertion")
 	}
-	for _, path := range []string{"/mapi.php", "/api/pay/create", "/api/pay/refund", "/api/pay/close", "/api/pay/refundquery", "/telegram/webhook", "/totp/enroll/{token}"} {
+	for _, path := range []string{"/mapi.php", "/api/pay/create", "/api/pay/refund", "/api/pay/close", "/api/pay/refundquery", "/telegram/webhook", "/telegram/hook/{webhook_id}", "/totp/enroll/{token}"} {
 		if _, ok := spec.Paths[path]["post"]; !ok {
 			t.Error("missing public POST", path)
 		}

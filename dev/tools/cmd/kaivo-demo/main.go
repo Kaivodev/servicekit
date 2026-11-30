@@ -44,6 +44,16 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	repo, e := filepath.Abs(args[1])
 	check(e)
 	action := args[2]
+	if action == "adopt-telegram-bots" && len(args) == 3 {
+		env := nativeEnvironment{root, repo, root}
+		backend := env.env("backend")
+		if backend["AIPAY_ENVIRONMENT"] != "development" || backend["AIPAY_TELEGRAM_API_BASE_URL"] != "http://127.0.0.1:9081" {
+			fmt.Println("Skipped mock bot adoption; inspect telegram-bots status with the IAM owner connection for this installation.")
+			return nil
+		}
+		adoptLegacyBots(env.owner)
+		return nil
+	}
 	mode := setting("AIPAY_DEMO_TARGET", "native")
 	require(mode == "native" || mode == "k8s", "unknown AIPAY_DEMO_TARGET")
 	var invitation invitationRequest
@@ -60,6 +70,9 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	funding := mode == "k8s" && (target == "deposits" || target == "deposit")
 	scope := action
 	if action == "run" {
+		if isMultiBot(target) {
+			require(mode == "native", target+" requires the native process stack")
+		}
 		if target == domainPoolScenario {
 			require(mode == "native", "domain-pool requires the native development stack")
 		}
@@ -192,6 +205,9 @@ func executeContext(ctx context.Context, args []string) (err error) {
 						loadOrigins()
 					} else {
 						start()
+					}
+					if p.name == "merchant" || p.name == "seller" {
+						d.selectRoleBots()
 					}
 					p.run()
 				})

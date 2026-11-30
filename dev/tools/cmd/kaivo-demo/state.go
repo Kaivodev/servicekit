@@ -126,6 +126,9 @@ type driver struct {
 	active                 *result
 	browsers               map[string]*browser
 	commandTOTPStep        *int64
+	managedTelegram        bool
+	roleBots               map[string]demoBot
+	protectedBotToken      string // In-memory response leak check for the current scenario.
 }
 
 func (d *driver) saveState() error {

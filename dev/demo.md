@@ -31,6 +31,45 @@ stack demo run cancel
 
 `epay-on` supports stopped native gateway stacks with either mTLS or plaintext gRPC. `build --workspace` updates the driver and rebuilds the original stack's simulator from `./cmd/upstream-sim` with a temporary modfile and `GOWORK=off`. Provisioning reuses the md5 checkpoints, obtains two approvals to lower limits for channels still using the old maximum, then completes EPay publication, binding and verification. If `stack coverage status` shows attestation, release and cancellation require a valid attestation. Run `stack coverage file` while the stack is stopped, before `up`.
 
+## Native managed Telegram scenarios
+
+Use the many-bot fixture and backend migration 000008 with IAM migration 000024. For an existing local stack, run the following from the servicekit root. The migration checks key-zero history with the IAM owner connection and adopts it for merchant 10001 and upstream 10002. A conflicting adoption stops the upgrade. The local sealing key in `inputs/backend/telegram.key` belongs with the database backup.
+
+```sh
+python3 -B dev/native/stack.py down
+python3 -B dev/native/stack.py build --workspace
+python3 -B dev/native/stack.py demo-config
+python3 -B dev/native/stack.py migrate
+```
+
+Start the rebuilt fixture in a separate terminal with `python3 -B dev/native/stack.py demo serve`. Then run `python3 -B dev/native/stack.py up`. On a fresh stack, complete `python3 -B dev/native/stack.py demo setup`. On a provisioned stack, run `python3 -B dev/native/stack.py demo setup registry` to register both existing approver devices with backend. The notice drill needs the provisioned form-md5 simulator channel, merchant V2 app, funded seller and release worker.
+
+```sh
+(
+  set -e
+  for scenario in multi-bot-import multi-bot-add multi-bot-isolation multi-bot-session \
+                  multi-bot-notices multi-bot-group multi-bot-disable multi-bot-rotate
+  do
+    python3 -B dev/native/stack.py demo run "$scenario"
+  done
+)
+```
+
+| Scenario | Checks |
+| --- | --- |
+| `multi-bot-import` | Imports both env identities first with two approvals. Restarts backend once with managed mode off and verifies both registered and legacy routes close. Restarts with the prepared settings and checks delivery through the registered routes. |
+| `multi-bot-add` | Approves a new bot, checks its live webhook and impact without a backend restart, then scans HTTP responses, approval records, audit, runtime logs, reports and private driver evidence for the submitted token. Only the fixture registry stores the token. |
+| `multi-bot-isolation` | Replays the same update twice per merchant bot, checks one reply each, and rejects crossed secrets and cross-role registration. |
+| `multi-bot-session` | Uses a new test user on two bots, checks the same account, rejects replay of a just-consumed TOTP and verifies role-wide unbinding. |
+| `multi-bot-notices` | Pays four simulator orders. For 403, 401 and 429 it checks a single private receipt on the backup. After a timeout it observes a retry on the first bot, disables it and checks the pending delivery switches. |
+| `multi-bot-group` | Checks addressed commands, silent non-owners, rebinding, and a departure reported by another bot. Restores the group to the imported merchant bot and waits for challenge deletion. |
+| `multi-bot-disable` | Disables the extra bot, queues a fixture update, checks last-active refusal and two-vote disable, then restores both bots and verifies that re-enabling discarded the backlog. |
+| `multi-bot-rotate` | Changes the token, verifies erasure of the previous ciphertext, delivers using both webhook secrets and checks that a URL mismatch pauses intake until operator recovery. |
+
+Rerun a failed command to resume its checkpoints. A completed scenario gets a fresh run ID on the next invocation. Each scenario that creates a bot disables and retires it before removing its fixture credentials. The two imported identities stay active. A role needs a free slot below the ten-bot limit. For the last-active drill, one role must have its imported bot as its only other active bot. Repeated runs also share the backend limit of 20 submissions per operator per hour. IAM counts successful MFA attempts and consumes each TOTP step, so allow time for the driver to pace them.
+
+Reports are under `../.local/dev/native/demo/reports/`. The ten-minute uncertain-delivery deadline and one-hour previous-secret expiry belong to backend integration tests. The native supervisor restarts only backend. For a stack with an external supervisor, import pauses after both approvals. Restart that backend with `AIPAY_TELEGRAM_MANAGED=false` and rerun the same command to verify both roles closed. At the next checkpoint, restart with `AIPAY_TELEGRAM_MANAGED=true` and rerun to verify both managed routes and the closed env routes. Keeper restart verification belongs to the deployment that runs the keeper.
+
 ## Native domain pool validation
 
 Use `prepare --domain-pool` on a separate native stack, or `demo-config --domain-pool` on an existing stopped stack. Backend must include migration 000007 from `wip/a154-backend` and IAM must include 000023. Complete regular setup after migration. If setup is already complete, run `demo setup registry`. Keep the simulator, `demo serve`, both gateways and provisioned V1 and V2 merchant applications available. Run `python3 -B dev/native/stack.py demo run domain-pool`.

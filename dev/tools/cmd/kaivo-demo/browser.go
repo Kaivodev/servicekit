@@ -160,6 +160,9 @@ func (b *browser) readResponse(req *http.Request, label string, res *http.Respon
 	if err != nil {
 		return nil, err
 	}
+	if token := b.d.protectedBotToken; token != "" {
+		require(!bytes.Contains(out, []byte(token)) && !bytes.Contains(encoded(res.Header), []byte(token)), "submitted bot token found in an HTTP response")
+	}
 	for _, c := range res.Cookies() {
 		require(strings.HasPrefix(c.Name, "__Host-") && c.Secure && c.Path == "/" && c.Domain == "", "unexpected browser cookie scope")
 		if c.MaxAge < 0 || c.Value == "" {

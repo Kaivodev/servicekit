@@ -123,6 +123,9 @@ def migrate():
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         if result.returncode:
             raise RuntimeError(f"{svc} migration failed; inspect its migration.log")
+        if svc == "iam":
+            subprocess.run([str(ROOT / "bin/kaivo-demo"), str(ROOT), str(LIBRARY), "adopt-telegram-bots"],
+                           check=True)
         print(f"{svc} migrated", flush=True)
 
 
@@ -235,6 +238,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("restart-backend").add_argument("--managed-off", action="store_true",
+        help="disable managed Telegram for this backend process only")
     prep = sub.add_parser("prepare")
     prep.add_argument("--domain-pool", action="store_true", help="enable the local A154 ingress domain pool")
     sub.add_parser("demo-config").add_argument("--domain-pool", action="store_true", help="enable the pool on a stopped stack")
@@ -357,6 +362,9 @@ def main():
             provision()
         elif args.action == "migrate":
             migrate()
+        elif args.action == "restart-backend":
+            stop("backend")
+            start(ROOT, "backend", telegram_off=args.managed_off)
         elif args.action == "up":
             mode = transport(ROOT)
             for name, peer in GATEWAYS.items():

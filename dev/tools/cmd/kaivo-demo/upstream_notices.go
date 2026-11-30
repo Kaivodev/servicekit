@@ -20,17 +20,20 @@ func (d *driver) routedNotice(event object, bot, prefix string, after int64) boo
 	if bot == upstreamBot {
 		private, group = sellerUser, sellerGroup
 	}
-	chats := map[int64]bool{}
+	chats := map[int64]string{}
 	for _, row := range rows {
 		chat := num(row, "chat_id")
-		require(row["bot"] == bot && (chat == private || chat == group) && !chats[chat], "unexpected account notice delivery destination")
+		require(row["bot"] == bot && (chat == private || chat == group) && chats[chat] == "", "unexpected account notice delivery destination")
 		if row["status"] == "pending" {
 			return false
 		}
 		require(row["status"] == "sent" && num(row, "attempts") > 0, "account notice delivery did not succeed")
-		chats[chat] = true
+		chats[chat] = bot
+		if id, ok := row["sender"].(string); ok {
+			chats[chat] = botName(id)
+		}
 	}
-	if !chats[private] || bot == merchantBot && !chats[demoGroup] {
+	if chats[private] == "" || bot == merchantBot && chats[demoGroup] == "" {
 		return false
 	}
 	ids := map[int64]int64{}
@@ -38,7 +41,7 @@ func (d *driver) routedNotice(event object, bot, prefix string, after int64) boo
 		if m.ID <= after || !strings.HasPrefix(m.Text, prefix) {
 			continue
 		}
-		require(botName(m.Bot) == bot && chats[m.Chat] && ids[m.Chat] == 0 && !m.Deleted && m.Document == nil, "wrong bot, chat or duplicate recorded notice")
+		require(botName(m.Bot) == chats[m.Chat] && ids[m.Chat] == 0 && !m.Deleted && m.Document == nil, "wrong bot, chat or duplicate recorded notice")
 		ids[m.Chat] = m.ID
 	}
 	if len(ids) != len(chats) {

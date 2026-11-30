@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"time"
 
@@ -20,19 +20,21 @@ const (
 	lastActive      = "INGRESS_DOMAIN_LAST_ACTIVE"
 )
 
+var namedRegistryCode = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
+
 // The local registry returns a bare array for the domain list and a string
 // code on HTTP 409. Share the portal browser's CSRF, cookies and transport.
-func (b *browser) ingressExchange(method, path, key string, body object, command *portalCommand, wantError string) any {
+func (b *browser) registryExchange(method, path, key string, body object, command *portalCommand, wantError string) any {
 	label := b.portalLabel(path)
 	send := func(grant string) (int, object, string) {
 		status, out, headers := b.portalExchange(method, path, label, key, body, grant)
 		var env object
-		require(decodeJSON(out, &env) == nil, "invalid ingress API envelope")
+		require(decodeJSON(out, &env) == nil, "invalid registry API envelope")
 		return status, env, headers.Get("X-Command-SHA256")
 	}
 	status, env, challenge := send("")
 	if command != nil && (status == 200 || status == 428) && env["code"] == json.Number("428") {
-		require(bytes.Equal(raw(challenge), command.digest[:]), "ingress reauthentication command digest mismatch")
+		require(bytes.Equal(raw(challenge), command.digest[:]), "registry reauthentication command digest mismatch")
 		status, env, _ = send(b.grant(*command))
 	}
 	if wantError != "" {
@@ -40,7 +42,20 @@ func (b *browser) ingressExchange(method, path, key string, body object, command
 		b.d.evidence("rejection", wantError)
 		return nil
 	}
-	require(status == 200 && env["code"] == json.Number("200"), fmt.Sprintf("%s returned HTTP %d, code %v", label, status, env["code"]))
+	if status != 200 || env["code"] != json.Number("200") {
+		code := "invalid"
+		switch value := env["code"].(type) {
+		case json.Number:
+			if _, err := value.Int64(); err == nil {
+				code = value.String()
+			}
+		case string:
+			if namedRegistryCode.MatchString(value) {
+				code = value
+			}
+		}
+		stop("%s returned HTTP %d, code %s", label, status, code)
+	}
 	return env["data"]
 }
 
@@ -51,7 +66,7 @@ func ingressList(v any) []any {
 }
 
 func (d *driver) ingressGet(path string) any {
-	return d.browser("operations").ingressExchange("GET", path, "", nil, nil, "")
+	return d.browser("operations").registryExchange("GET", path, "", nil, nil, "")
 }
 
 func ingressFlag(v bool) byte {
@@ -159,7 +174,7 @@ func (d *driver) ingressApproval(label string, build func() object, afterFirst f
 	}
 	key := d.key(d.scope + "/" + label)
 	cmd := ingressCommand(method, path, path, "submit", key, body, ingressFields(body))
-	r := obj(d.browser("operations").ingressExchange("POST", path, key, body, &cmd, ""))
+	r := obj(d.browser("operations").registryExchange("POST", path, key, body, &cmd, ""))
 	actor := d.required("user/operations")
 	digest := ingressDigest(r, body, actor, kind)
 	aid := str(r, "approval_request_id")
@@ -175,7 +190,7 @@ func (d *driver) ingressApproval(label string, build func() object, afterFirst f
 		d.login(person)
 		voteLabel := label + "/" + person
 		assertion := d.ingressBody(voteLabel, func() object { return object{"assertion": d.assert(person, digest)} })
-		r = obj(d.browser(person).ingressExchange("POST", domainsPath+"/approvals/"+aid+"/assertions", d.key(d.scope+"/"+voteLabel), assertion, nil, ""))
+		r = obj(d.browser(person).registryExchange("POST", domainsPath+"/approvals/"+aid+"/assertions", d.key(d.scope+"/"+voteLabel), assertion, nil, ""))
 		require(r["approval_request_id"] == aid && bytes.Equal(ingressDigest(r, body, actor, kind), digest), "approval request changed between votes")
 		votes := approvalRecords(r)
 		require(len(votes) == i+1, "incorrect backend vote count")
@@ -228,7 +243,7 @@ func (d *driver) emergency(label, host, action, wantError string) {
 	path := domainsPath + "/" + host + "/emergency"
 	key := d.key(d.scope + "/" + label)
 	cmd := ingressCommand("IngressDomains/Emergency", path, domainsPath+"/:host/emergency", "emergency", key, body, fields)
-	reply := d.browser("operations").ingressExchange("POST", path, key, body, &cmd, wantError)
+	reply := d.browser("operations").registryExchange("POST", path, key, body, &cmd, wantError)
 	if wantError == "" {
 		state := map[string]string{"drain": "draining", "disable": "disabled"}[action]
 		require(obj(reply)["state"] == state && obj(reply)["host"] == host, "incorrect emergency transition")
