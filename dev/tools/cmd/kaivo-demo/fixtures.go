@@ -106,6 +106,7 @@ type fixtures struct {
 	upstreamToken, upstreamWebhook string
 	mu                             sync.Mutex
 	host                           string
+	dialMerchant                   func(string, string, time.Duration) (net.Conn, error)
 	config                         syncatomic.Pointer[fixtureConfig]
 }
 
@@ -388,15 +389,21 @@ func (f *fixtures) notify(w http.ResponseWriter, r *http.Request) {
 	}
 	io.WriteString(w, "success")
 }
-func tunnel(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "CONNECT" || (r.Host != "127.0.0.1:9082" && r.Host != "[::1]:9082") {
+
+// The configured name is ASCII. EqualFold alone also matches some Unicode letters.
+func equalASCIIHost(got, want string) bool {
+	return len(got) == len(want) && strings.EqualFold(got, want)
+}
+
+func (f *fixtures) tunnel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodConnect || (r.Host != "127.0.0.1:9082" && r.Host != "[::1]:9082" && !equalASCIIHost(r.Host, "localhost:9082")) {
 		w.WriteHeader(403)
 		return
 	}
-	connectMerchant(w, r, "127.0.0.1:9082", nil)
+	f.connectMerchant(w, r, "127.0.0.1:9082", nil)
 }
-func connectMerchant(w http.ResponseWriter, r *http.Request, address string, record func() error) {
-	dst, e := net.DialTimeout("tcp4", address, 2*time.Second)
+func (f *fixtures) connectMerchant(w http.ResponseWriter, r *http.Request, address string, record func() error) {
+	dst, e := f.dialMerchant("tcp4", address, 2*time.Second)
 	if e != nil {
 		w.WriteHeader(502)
 		return
@@ -422,7 +429,7 @@ func connectMerchant(w http.ResponseWriter, r *http.Request, address string, rec
 func (d *driver) serve() {
 	env := d.env("backend")
 	readPortalOrigins(env)
-	f := fixtures{dir: d.dir, token: d.fixtureToken(env["AIPAY_TELEGRAM_BOT_TOKEN_FILE"]), webhook: env["AIPAY_TELEGRAM_WEBHOOK_URL"]}
+	f := fixtures{dir: d.dir, dialMerchant: net.DialTimeout, token: d.fixtureToken(env["AIPAY_TELEGRAM_BOT_TOKEN_FILE"]), webhook: env["AIPAY_TELEGRAM_WEBHOOK_URL"]}
 	require(f.token != "" && f.webhook != "", "missing Bot API configuration")
 	if upstreamEnabled(env) {
 		f.upstreamToken = d.fixtureToken(env["AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE"])
@@ -433,7 +440,7 @@ func (d *driver) serve() {
 	for _, s := range []struct {
 		port   int
 		handle http.HandlerFunc
-	}{{9081, f.bot}, {9082, f.notify}, {3128, tunnel}} {
+	}{{9081, f.bot}, {9082, f.notify}, {3128, f.tunnel}} {
 		l, e := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", s.port))
 		check(e)
 		defer l.Close()

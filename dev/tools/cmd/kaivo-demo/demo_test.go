@@ -414,13 +414,21 @@ func TestMerchantReceipt(t *testing.T) {
 	if e != nil || len(rs) != 1 || rs[0].MerchantOrder != "M" {
 		t.Fatal(rs, e)
 	}
-	req := httptest.NewRequest("CONNECT", "http://localhost", nil)
-	req.Host = "127.0.0.1:5432"
-	w := httptest.NewRecorder()
-	tunnel(w, req)
-	if w.Code != 403 {
-		t.Fatal("unapproved proxy port")
-	}
+}
+
+func TestNativeFixtureTunnel(t *testing.T) {
+	f := &fixtures{}
+	checkFixtureProxy(t, f, f.tunnel, "127.0.0.1:9082", []fixtureProxyCase{
+		{"CONNECT", "localhost:9082", 200},
+		{"CONNECT", "LoCaLhOsT:9082", 200},
+		{"CONNECT", "127.0.0.1:9082", 200},
+		{"CONNECT", "[::1]:9082", 200},
+		{"CONNECT", "other.test:9082", 403},
+		{"CONNECT", "127.0.0.2:9082", 403},
+		{"CONNECT", "localhost:5432", 403},
+		{"CONNECT", "127.0.0.1:5432", 403},
+		{"GET", "localhost:9082", 403},
+	})
 }
 func TestResumeAndReport(t *testing.T) {
 	root := t.TempDir()

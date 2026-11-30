@@ -8,13 +8,100 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	syncatomic "sync/atomic"
 	"testing"
 	"time"
 )
+
+type fixtureProxyCase struct {
+	method, target string
+	status         int
+}
+
+// Exercise the handler over HTTP, directing successful dials to an isolated merchant.
+func checkFixtureProxy(t *testing.T, f *fixtures, handler http.HandlerFunc, merchantTarget string, cases []fixtureProxyCase) {
+	t.Helper()
+	merchant := httptest.NewServer(nil)
+	defer merchant.Close()
+	var dials syncatomic.Int32
+	f.dialMerchant = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		dials.Add(1)
+		if network != "tcp4" || address != merchantTarget {
+			t.Errorf("dial(%q, %q), want tcp4 %s", network, address, merchantTarget)
+		}
+		return net.DialTimeout("tcp4", merchant.Listener.Addr().String(), timeout)
+	}
+	proxy := httptest.NewServer(handler)
+	defer proxy.Close()
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
+			before := dials.Load()
+			c, _, code := fixtureProxyRequest(t, proxy.Listener.Addr().String(), tc.method, tc.target)
+			c.Close()
+			var wantDials int32
+			if tc.status == http.StatusOK {
+				wantDials = 1
+			}
+			if got := dials.Load() - before; code != tc.status || got != wantDials {
+				t.Fatalf("got status %d and %d dials, want %d and %d", code, got, tc.status, wantDials)
+			}
+		})
+	}
+}
+
+func fixtureProxyRequest(t *testing.T, proxy, method, target string) (net.Conn, *bufio.Reader, int) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", proxy, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	uri := "/"
+	if method == http.MethodConnect {
+		uri = target
+	}
+	fmt.Fprintf(c, "%s %s HTTP/1.1\r\nHost: %s\r\n\r\n", method, uri, target)
+	r := bufio.NewReader(c)
+	res, err := http.ReadResponse(r, &http.Request{Method: method})
+	if err != nil {
+		c.Close()
+		t.Fatal(err)
+	}
+	return c, r, res.StatusCode
+}
+
+func TestKubeFixtureProxy(t *testing.T) {
+	const host = "demo-fixtures.kaivo-sim.svc.cluster.local"
+	const merchant = "127.0.0.1:8082"
+	f := &fixtures{dir: t.TempDir(), host: host + ":8082"}
+	var lookups syncatomic.Int32
+	lookup := func(_ context.Context, network, name string) ([]netip.Addr, error) {
+		lookups.Add(1)
+		if network != "ip" || name != host {
+			t.Errorf("unexpected lookup(%q, %q)", network, name)
+		}
+		return []netip.Addr{netip.MustParseAddr("10.96.0.17"), netip.MustParseAddr("fd00::17")}, nil
+	}
+	handler := func(w http.ResponseWriter, r *http.Request) { f.proxy(w, r, merchant, lookup) }
+	checkFixtureProxy(t, f, handler, merchant, []fixtureProxyCase{
+		{"CONNECT", strings.ToUpper(host) + ":8082", 200},
+		{"CONNECT", "10.96.0.17:8082", 200},
+		{"CONNECT", "[fd00::17]:8082", 200},
+		{"CONNECT", "10.96.0.18:8082", 403},
+		{"CONNECT", "other.test:8082", 403},
+		{"CONNECT", host + ":5432", 403},
+		{"GET", host + ":8082", 403},
+	})
+	if got := lookups.Load(); got != 3 {
+		t.Fatalf("got %d lookups, want one per IP literal", got)
+	}
+}
 
 func TestServeKubeFixtures(t *testing.T) {
 	t.Run("merchant only", func(t *testing.T) { exerciseKubeFixtures(t, false) })
@@ -133,28 +220,8 @@ func exerciseKubeFixtures(t *testing.T, upstream bool) {
 	if send("deleteMessage", object{"chat_id": merchantUser, "message_id": 1}) != 200 || strings.Contains(read("/messages.json"), "test delivery") {
 		t.Fatal("message deletion")
 	}
-	connect := func(target string) (net.Conn, *bufio.Reader, int) {
-		c, e := net.DialTimeout("tcp", listeners["0.0.0.0:3128"].Addr().String(), time.Second)
-		if e != nil {
-			t.Fatal(e)
-		}
-		c.SetDeadline(time.Now().Add(3 * time.Second))
-		fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
-		r := bufio.NewReader(c)
-		res, e := http.ReadResponse(r, &http.Request{Method: "CONNECT"})
-		if e != nil {
-			c.Close()
-			t.Fatal(e)
-		}
-		return c, r, res.StatusCode
-	}
-	bad, _, code := connect("127.0.0.1:5432")
-	bad.Close()
-	if code != 403 {
-		t.Fatal("proxy destination policy")
-	}
 	host := "demo-fixtures.kaivo-sim.svc.cluster.local:8082"
-	c, reader, code := connect(host)
+	c, reader, code := fixtureProxyRequest(t, listeners["0.0.0.0:3128"].Addr().String(), "CONNECT", host)
 	defer c.Close()
 	if code != 200 {
 		t.Fatal("CONNECT failed", code)

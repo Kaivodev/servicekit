@@ -1,7 +1,13 @@
-// Package egressproxy provides a CONNECT-only proxy for allowlisted market
-// hosts. It supports only IPv4 targets and dials validated DNS answers directly.
-// It relays opaque bytes without TLS decryption. There is no OTLP exporter.
-// Collector transport_error metrics and proxy connection logs report failures.
+// Package egressproxy provides a CONNECT-only proxy for market, notifier and
+// gateway traffic. It relays opaque bytes without TLS decryption. There is no
+// OTLP exporter. Proxy connection logs report failures, as do the market
+// collector's transport_error metrics.
+//
+// Clients may CONNECT only to exact allowlisted hostnames on port 443. The
+// proxy refuses IP literals. For each authorized CONNECT it performs one A
+// lookup of the absolute hostname. If any answer is non-public, it rejects the
+// entire CONNECT with HTTP 403. It dials only addresses from that checked
+// answer set. AllowCIDRs can exempt explicit ranges in development only.
 package egressproxy
 
 import (
@@ -14,6 +20,7 @@ var denied = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("127.0.0.0/8"),
 	netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("172.16.0.0/12"),
 	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
 	netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("224.0.0.0/4"), netip.MustParsePrefix("240.0.0.0/4"), // includes limited broadcast

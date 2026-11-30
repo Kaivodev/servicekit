@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"sync"
@@ -21,7 +23,7 @@ import (
 )
 
 func TestAddressPolicy(t *testing.T) {
-	for _, prefix := range []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "2001:db8::/32", "64:ff9b::/96"} {
+	for _, prefix := range []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "255.255.255.255/32", "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "2001:db8::/32", "64:ff9b::/96"} {
 		p := netip.MustParsePrefix(prefix)
 		// Exercise both ends of each required prefix.
 		a := p.Masked().Addr()
@@ -221,6 +223,48 @@ func TestDNSValidation(t *testing.T) {
 				t.Fatal(code, lookups.Load(), dials.Load())
 			}
 		})
+	}
+}
+
+func TestDNSRebindingAcrossConnects(t *testing.T) {
+	s := newTestServer(t, Config{}, io.Discard)
+	public := netip.MustParseAddr("1.1.1.1")
+	var lookups, dials atomic.Int32
+	s.lookup = func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		if network != "ip4" || host != "exchange.test." {
+			t.Errorf("unexpected lookup(%q, %q)", network, host)
+		}
+		if lookups.Add(1) == 1 {
+			return []netip.Addr{public}, nil
+		}
+		return []netip.Addr{public, netip.MustParseAddr("10.0.0.1")}, nil
+	}
+	upstream := httptest.NewTLSServer(nil)
+	defer upstream.Close()
+	s.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		if network != "tcp" || address != net.JoinHostPort(public.String(), "443") {
+			t.Errorf("dialed unchecked destination %q %q", network, address)
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", upstream.Listener.Addr().String())
+	}
+	r := start(t, s)
+	client := r.client(t)
+	code, _ := response(t, client, request("exchange.test:443"))
+	if code != http.StatusOK || lookups.Load() != 1 || dials.Load() != 1 {
+		t.Fatalf("first CONNECT: status %d, lookups %d, dials %d", code, lookups.Load(), dials.Load())
+	}
+	tlsConfig := upstream.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tlsConfig.ServerName = upstream.Certificate().DNSNames[0]
+	tunnel := tls.Client(client, tlsConfig)
+	if err := tunnel.HandshakeContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tunnel.Close()
+
+	code, _ = response(t, r.client(t), request("exchange.test:443"))
+	if code != http.StatusForbidden || lookups.Load() != 2 || dials.Load() != 1 {
+		t.Fatalf("second CONNECT: status %d, lookups %d, dials %d", code, lookups.Load(), dials.Load())
 	}
 }
 

@@ -1,4 +1,4 @@
-// Command egress-proxy serves the namespace-local market CONNECT proxy.
+// Command egress-proxy serves the namespace-local CONNECT proxy for market, notifier and gateway traffic.
 // It never terminates TLS or loads exchange credentials.
 package main
 

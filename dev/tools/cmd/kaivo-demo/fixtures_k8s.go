@@ -166,7 +166,7 @@ type proxyConnection struct {
 	At     time.Time
 }
 
-func (f *fixtures) proxy(w http.ResponseWriter, r *http.Request, localMerchant string) {
+func (f *fixtures) proxy(w http.ResponseWriter, r *http.Request, localMerchant string, lookup func(context.Context, string, string) ([]netip.Addr, error)) {
 	if r.Method != "CONNECT" {
 		w.WriteHeader(403)
 		return
@@ -177,9 +177,9 @@ func (f *fixtures) proxy(w http.ResponseWriter, r *http.Request, localMerchant s
 		w.WriteHeader(403)
 		return
 	}
-	if target != hostname {
-		// Notifier pins DNS and sends the ClusterIP in CONNECT. Resolve only our
-		// configured Service, never a caller-controlled hostname.
+	if !equalASCIIHost(target, hostname) {
+		// Current notifiers send the Service hostname. Older notifiers pin DNS
+		// and send the ClusterIP, so resolve only the configured Service here.
 		ip, e := netip.ParseAddr(target)
 		if e != nil {
 			w.WriteHeader(403)
@@ -187,13 +187,13 @@ func (f *fixtures) proxy(w http.ResponseWriter, r *http.Request, localMerchant s
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", hostname)
+		ips, e := lookup(ctx, "ip", hostname)
 		if e != nil || !slices.ContainsFunc(ips, func(a netip.Addr) bool { return a.Unmap() == ip.Unmap() }) {
 			w.WriteHeader(403)
 			return
 		}
 	}
-	connectMerchant(w, r, localMerchant, func() error {
+	f.connectMerchant(w, r, localMerchant, func() error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		p := filepath.Join(f.dir, "connections.json")
@@ -218,7 +218,7 @@ func serveKubeFixturesWithListeners(ctx context.Context, dir, localMerchant stri
 	defer lock.Close()
 	ns := setting("AIPAY_DEMO_NS_SIM", "kaivo-sim")
 	require(dnsLabel.MatchString(ns), "invalid simulator namespace")
-	f := &fixtures{dir: dir, host: fixtureService + "." + ns + ".svc.cluster.local:8082"}
+	f := &fixtures{dir: dir, dialMerchant: net.DialTimeout, host: fixtureService + "." + ns + ".svc.cluster.local:8082"}
 	upstream, err := strconv.ParseBool(setting("AIPAY_TELEGRAM_UPSTREAM_ENABLED", "true"))
 	require(err == nil, "AIPAY_TELEGRAM_UPSTREAM_ENABLED must be a boolean")
 	if path := os.Getenv("AIPAY_TELEGRAM_UPSTREAM_BOT_TOKEN_FILE"); path != "" && upstream {
@@ -242,7 +242,9 @@ func serveKubeFixturesWithListeners(ctx context.Context, dir, localMerchant stri
 	check(os.Chmod(path, 0600))
 	go f.configure(l)
 	errs := make(chan error, 4)
-	proxy := func(w http.ResponseWriter, r *http.Request) { f.proxy(w, r, localMerchant) }
+	proxy := func(w http.ResponseWriter, r *http.Request) {
+		f.proxy(w, r, localMerchant, net.DefaultResolver.LookupNetIP)
+	}
 	for _, s := range []struct {
 		port    int
 		handler http.HandlerFunc
