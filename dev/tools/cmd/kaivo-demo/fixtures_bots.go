@@ -5,10 +5,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
+	merchantBotID    = 10001
+	upstreamBotID    = 10002
 	merchantBot      = "merchant"
 	upstreamBot      = "upstream"
 	merchantUsername = "kaivo_demo_bot"
@@ -21,10 +26,14 @@ const (
 
 // Empty namespaces in older message and delivery records identify the merchant bot.
 func botName(name string) string {
-	if name == "" {
+	switch name {
+	case "", "10001":
 		return merchantBot
+	case "10002":
+		return upstreamBot
+	default:
+		return name
 	}
-	return name
 }
 
 func (m *message) UnmarshalJSON(data []byte) error {
@@ -38,50 +47,141 @@ func (m *message) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type mockBot struct {
-	name, token, webhook, username, firstName string
+const botRegistryFile = "bot-registry.json"
+
+type registeredBot struct {
+	ID        int64  `json:"id"`
+	Token     string `json:"token"`
+	Username  string `json:"username"`
+	FirstName string `json:"first_name"`
 }
 
-func (cfg fixtureConfig) selectBot(path string) (mockBot, string, bool) {
-	path, ok := strings.CutPrefix(path, "/bot")
-	token, method, slash := strings.Cut(path, "/")
-	if !ok || !slash || token == "" {
-		return mockBot{}, "", false
+type mockBot struct {
+	id                                 int64
+	name, webhook, username, firstName string
+}
+
+func tokenID(token string) int64 {
+	prefix, suffix, ok := strings.Cut(token, ":")
+	id, err := strconv.ParseInt(prefix, 10, 64)
+	if !ok || suffix == "" || err != nil || id <= 0 || strconv.FormatInt(id, 10) != prefix {
+		return 0
 	}
+	return id
+}
+
+// Each map has one writer (the locked driver) and is replaced atomically.
+func readBotMap[T any](dir, name string) (map[string]T, error) {
+	entries := map[string]T{}
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return entries, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if json.Unmarshal(b, &entries) != nil || entries == nil {
+		return nil, errors.New("invalid bot fixture state")
+	}
+	return entries, nil
+}
+
+func (cfg fixtureConfig) selectBot(dir, token string) (mockBot, bool, error) {
+	id := tokenID(token)
 	switch token {
 	case cfg.Token:
-		return mockBot{merchantBot, token, cfg.Webhook, merchantUsername, "Demo Merchant"}, method, true
+		return mockBot{id, merchantBot, cfg.Webhook, merchantUsername, "Demo Merchant"}, true, nil
 	case cfg.UpstreamToken:
-		return mockBot{upstreamBot, token, cfg.UpstreamWebhook, upstreamUsername, "Demo Upstream"}, method, true
+		return mockBot{id, upstreamBot, cfg.UpstreamWebhook, upstreamUsername, "Demo Upstream"}, true, nil
 	}
-	return mockBot{}, "", false
+	if id == 0 || id == merchantBotID || id == upstreamBotID || id == tokenID(cfg.Token) || id == tokenID(cfg.UpstreamToken) {
+		return mockBot{}, false, nil
+	}
+	bots, err := readBotMap[registeredBot](dir, botRegistryFile)
+	key := strconv.FormatInt(id, 10)
+	b := bots[key]
+	return mockBot{id, key, "", b.Username, b.FirstName}, b.ID == id && b.Token == token, err
+}
+
+func (d *driver) registeredBots() map[string]registeredBot {
+	bots, err := readBotMap[registeredBot](d.dir, botRegistryFile)
+	check(err)
+	return bots
+}
+
+func (d *driver) addBot(id int64, username, firstName string) string {
+	require(id > 0 && id != merchantBotID && id != upstreamBotID && username != "" && firstName != "", "invalid additional bot identity")
+	key := strconv.FormatInt(id, 10)
+	bots := d.registeredBots()
+	_, exists := bots[key]
+	require(!exists, "bot already registered")
+	token := key + ":" + b64.EncodeToString(random(32))
+	bots[key] = registeredBot{id, token, username, firstName}
+	check(atomic(filepath.Join(d.dir, botRegistryFile), encoded(bots)))
+	return token
+}
+
+func (d *driver) rotateBotToken(id int64) string {
+	key := strconv.FormatInt(id, 10)
+	bots := d.registeredBots()
+	b, ok := bots[key]
+	require(ok, "bot is not registered")
+	b.Token = key + ":" + b64.EncodeToString(random(32))
+	bots[key] = b
+	check(atomic(filepath.Join(d.dir, botRegistryFile), encoded(bots)))
+	return b.Token
+}
+
+// The driver and fixture run in separate processes. Removal and webhook
+// mutations must agree on whether this registration is still current.
+func lockBotState(dir string) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (d *driver) removeBot(id int64) {
+	lock, err := lockBotState(d.dir)
+	check(err)
+	defer lock.Close()
+	key := strconv.FormatInt(id, 10)
+	bots := d.registeredBots()
+	_, ok := bots[key]
+	require(ok, "bot is not registered")
+	d.clearWebhookFault(key)
+	err = os.Remove(webhookFile(d.dir, key))
+	if !errors.Is(err, os.ErrNotExist) {
+		check(err)
+	}
+	delete(bots, key)
+	check(atomic(filepath.Join(d.dir, botRegistryFile), encoded(bots)))
 }
 
 type webhookFault struct {
-	WrongURL       bool `json:"wrong_url,omitempty"`
-	DropChatMember bool `json:"drop_chat_member,omitempty"`
+	WrongURL        bool    `json:"wrong_url,omitempty"`
+	DropChatMember  bool    `json:"drop_chat_member,omitempty"`
+	Banned          bool    `json:"banned,omitempty"`
+	BlockedChats    []int64 `json:"blocked_chats,omitempty"`
+	UnknownChats    []int64 `json:"unknown_chats,omitempty"`
+	RateLimited     bool    `json:"rate_limited,omitempty"`
+	RetryAfter      int     `json:"retry_after,omitempty"`
+	Timeout         bool    `json:"timeout,omitempty"`
+	ServerError     bool    `json:"server_error,omitempty"`
+	Username        string  `json:"username,omitempty"`
+	SetWebhookFails bool    `json:"setwebhook_fails,omitempty"`
 }
 
-func webhookFaults(dir string) (map[string]webhookFault, error) {
-	faults := map[string]webhookFault{}
-	b, err := os.ReadFile(filepath.Join(dir, "bot-faults.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return faults, nil
-	}
-	if err == nil {
-		err = json.Unmarshal(b, &faults)
-		if err == nil && faults == nil {
-			return nil, errors.New("invalid webhook fault state")
-		}
-	}
-	return faults, err
-}
-
-// The driver lock serializes writers. The fixture sees a complete file on every read.
 func (d *driver) setWebhookFault(bot string, fault webhookFault) {
-	faults, err := webhookFaults(d.dir)
+	bot = botName(bot)
+	faults, err := readBotMap[webhookFault](d.dir, "bot-faults.json")
 	check(err)
-	if fault == (webhookFault{}) {
+	if reflect.DeepEqual(fault, webhookFault{}) {
 		delete(faults, bot)
 	} else {
 		faults[bot] = fault

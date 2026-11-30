@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"html"
+	"maps"
+	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -52,6 +57,7 @@ func (d *driver) deliver(label string, user, chat int64, command func() string) 
 	return d.deliverBot(merchantBot, label, user, chat, command)
 }
 func (d *driver) deliverBot(bot, label string, user, chat int64, command func() string) message {
+	bot = botName(bot)
 	require(user > 0 && (chat == user || chat < 0), "invalid Telegram sender or chat")
 	key := deliveryPrefix(bot) + "/" + d.scope + "/" + label
 	var saved message
@@ -102,10 +108,8 @@ func (d *driver) newDelivery(user, chat int64, command func() string) delivery {
 	return d.newBotDelivery(merchantBot, user, chat, command)
 }
 func (d *driver) newBotDelivery(bot string, user, chat int64, command func() string) delivery {
-	counter := "update_id"
-	if bot == upstreamBot {
-		counter = "upstream/update_id"
-	}
+	bot = botName(bot)
+	counter := botCounter(bot)
 	var serial int64
 	if !d.read(counter, &serial) {
 		// Backend keeps update digests for 24 hours, including across fresh driver states.
@@ -140,25 +144,97 @@ func (d *driver) sendDelivery(env map[string]string, key string, t *delivery, fi
 	})
 }
 
+func botCounter(bot string) string {
+	if botName(bot) == merchantBot {
+		return "update_id"
+	}
+	return bot + "/update_id"
+}
+
+// An explicit ID allows exact replays and the same update on multiple bots.
+// Keep generated IDs above the high-water mark, including across driver restarts.
+func (d *driver) postBotUpdate(botID, updateID int64, update object) int {
+	bot := botName(strconv.FormatInt(botID, 10))
+	require(updateID > 0 && update != nil, "invalid explicit bot update")
+	target := d.botWebhookTarget(bot, func() map[string]string { return d.env("backend") })
+	body := maps.Clone(update)
+	body["update_id"] = updateID
+	req := d.localWebhookRequest(target, body)
+	counter := botCounter(bot)
+	var last int64
+	if !d.read(counter, &last) {
+		last = time.Now().UnixMilli()
+	}
+	if updateID > last {
+		d.put(counter, updateID)
+	}
+	code, _ := d.browser("merchant").send(req, "explicit bot update")
+	return code
+}
+
+type webhookTarget struct {
+	route, host, secret string
+}
+
+func (d *driver) botWebhookTarget(bot string, fallbackEnv func() map[string]string) webhookTarget {
+	bot = botName(bot)
+	configured := bot == merchantBot || bot == upstreamBot
+	if !configured {
+		_, ok := d.registeredBots()[bot]
+		require(ok, "bot is not registered")
+	}
+	hook, err := readBotWebhook(d.dir, bot)
+	if configured && errors.Is(err, os.ErrNotExist) {
+		route, secret := webhookSettings(fallbackEnv(), bot)
+		return webhookTarget{route: route, secret: secret}
+	}
+	require(err == nil && hook.URL != "", "bot has no registered webhook")
+	u, err := url.Parse(hook.URL)
+	require(err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && u.Fragment == "", "invalid registered webhook URL")
+	return webhookTarget{route: u.RequestURI(), host: u.Host, secret: hook.Secret}
+}
+
 func (d *driver) postTelegram(env map[string]string, t delivery, markSent func() error) {
-	route, secret := webhookSettings(env, t.Bot)
-	code := d.postWebhook(route, secret, t, markSent)
+	target := d.botWebhookTarget(t.Bot, func() map[string]string { return env })
+	code := d.sendDeliveryUpdate(target, t, markSent)
 	require(code == 200, "webhook delivery failed")
 }
 func (d *driver) postWebhook(route, secret string, t delivery, markSent func() error) int {
-	b := d.browser("merchant")
+	return d.sendDeliveryUpdate(webhookTarget{route: route, secret: secret}, t, markSent)
+}
+
+func (d *driver) sendDeliveryUpdate(target webhookTarget, t delivery, markSent func() error) int {
+	req := d.localWebhookRequest(target, t.update())
 	cmd := strings.Fields(t.Command)[0]
-	req := b.request("POST", route, "application/json", encoded(t.update()), map[string]string{"X-Telegram-Bot-Api-Secret-Token": secret})
 	if cmd == "/start" && botName(t.Bot) == merchantBot {
 		d.queueStart(t.User)
 	}
-	var code int
-	if markSent == nil {
-		code, _ = b.send(req, route+" "+cmd)
-	} else {
-		code = b.sendTracked(req, route+" "+cmd, markSent)
+	label := target.route + " " + cmd
+	if target.host != "" {
+		label = "registered bot webhook"
 	}
+	b := d.browser("merchant")
+	if markSent != nil {
+		return b.sendTracked(req, label, markSent)
+	}
+	code, _ := b.send(req, label)
 	return code
+}
+
+func (d *driver) localWebhookRequest(target webhookTarget, update object) *http.Request {
+	b := d.browser("merchant")
+	req, err := http.NewRequestWithContext(d.ctx, "POST", "http://"+b.addr+target.route, bytes.NewReader(encoded(update)))
+	require(err == nil, "invalid local webhook request")
+	req.Host = strings.TrimPrefix(b.origin, "https://")
+	if target.host != "" {
+		req.Host = target.host
+	}
+	req.Header.Set("User-Agent", "Kaivo demo browser")
+	req.Header.Set("Content-Type", "application/json")
+	if target.secret != "" {
+		req.Header.Set("X-Telegram-Bot-Api-Secret-Token", target.secret)
+	}
+	return req
 }
 
 func (d *driver) deliveryReplies(t delivery) []message {

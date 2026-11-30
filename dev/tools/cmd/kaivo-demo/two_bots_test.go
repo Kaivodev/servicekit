@@ -74,7 +74,7 @@ func TestTwoBotAPIsOnOneListener(t *testing.T) {
 			}
 		}
 	}
-	api("unknown", "getMe", object{}, 404)
+	api("unknown", "getMe", object{}, 401)
 	api("", "getWebhookInfo", object{}, 404)
 	d := driver{dir: f.dir}
 	d.setWebhookFault(merchantBot, webhookFault{WrongURL: true})
@@ -223,8 +223,8 @@ func TestKubeBotControlUsesMountedTokens(t *testing.T) {
 				config(c, 400)
 				res := httptest.NewRecorder()
 				f.bot(res, httptest.NewRequest("POST", "/bot10002:test/getMe", strings.NewReader("{}")))
-				if res.Code != 404 {
-					t.Fatal("absent upstream token accepted")
+				if res.Code != 401 {
+					t.Fatal("absent upstream token must be unauthorized")
 				}
 			}
 		})

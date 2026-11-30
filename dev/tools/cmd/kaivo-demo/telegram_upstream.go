@@ -19,10 +19,10 @@ func upstreamEnabled(env map[string]string) bool {
 	return enabled
 }
 func deliveryPrefix(bot string) string {
-	if bot == upstreamBot {
-		return "telegram-upstream"
+	if botName(bot) == merchantBot {
+		return "telegram"
 	}
-	return "telegram"
+	return "telegram-" + bot
 }
 func webhookSettings(env map[string]string, bot string) (string, string) {
 	prefix, route := "AIPAY_TELEGRAM_", "/telegram/webhook"
