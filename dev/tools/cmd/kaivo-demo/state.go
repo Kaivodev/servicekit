@@ -362,14 +362,19 @@ func driverAt(root, repo, scope, dir string) *driver {
 		d.history.RefundFlow = "manual"
 	}
 	d.demoEnvironment = nativeEnvironment{root, repo, d.dir}
+	d.loadState()
+	d.loadReport()
+	return d
+}
+
+func (d *driver) loadState() {
+	clear(d.data)
 	b, e := os.ReadFile(filepath.Join(d.dir, "state.json"))
 	if e == nil {
 		decode(b, &d.data)
 	} else if !errors.Is(e, os.ErrNotExist) {
 		check(e)
 	}
-	d.loadReport()
-	return d
 }
 
 func (d *driver) loadReport() {

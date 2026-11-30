@@ -68,7 +68,7 @@ func (d *driver) invite(n string, roles ...string) {
 			label = "approve " + label
 		}
 		return d.browser(admin).write(label, path, func() object { return body })
-	})
+	}, nil)
 	b := d.browser(n)
 	res := b.write("accept/"+n, "/auth/invitations/accept", func() object {
 		t := d.mail(d.email(n), invitationSubject)
@@ -97,7 +97,7 @@ func (d *driver) invite(n string, roles ...string) {
 
 const invitationSubject = "账户邀请"
 
-func (d *driver) issueInvitation(req invitationRequest, submit func(admin, path string, body object) object) (string, string) {
+func (d *driver) issueInvitation(req invitationRequest, submit func(admin, path string, body object) object, recordID func(string)) (string, string) {
 	d.login("admin1")
 	path := "/invitations/platform-staff"
 	body := object{"email": req.Email, "platform_roles": req.Roles}
@@ -116,6 +116,9 @@ func (d *driver) issueInvitation(req invitationRequest, submit func(admin, path 
 	}
 	invID := str(inv, "id")
 	require(canonicalID(invID), "invalid invitation ID")
+	if recordID != nil {
+		recordID(invID)
+	}
 	if str(inv, "status") == "pending_approval" {
 		d.login("admin2")
 		inviter, approver := d.required("user/admin1"), d.required("user/admin2")

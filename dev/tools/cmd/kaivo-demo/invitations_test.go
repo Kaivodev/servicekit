@@ -41,8 +41,8 @@ func TestInvitationPrerequisites(t *testing.T) {
 	root := t.TempDir()
 	args := []string{root, ".", "invite", "seller", "s@demo.test"}
 	t.Setenv("AIPAY_DEMO_TARGET", "k8s")
-	if err := execute(args); err == nil || !strings.Contains(err.Error(), "native target") {
-		t.Fatal("expected native target refusal")
+	if err := execute(args); err == nil || !strings.Contains(err.Error(), "complete demo setup") {
+		t.Fatal("expected Kubernetes setup prerequisite")
 	}
 	t.Setenv("AIPAY_DEMO_TARGET", "native")
 	check(atomic(filepath.Join(root, "env/backend.env"), nil))

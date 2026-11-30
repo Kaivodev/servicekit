@@ -59,7 +59,26 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	require(mode == "native" || mode == "k8s", "unknown AIPAY_DEMO_TARGET")
 	var invitation invitationRequest
 	if action == "invite" {
-		require(mode == "native", "demo invite requires the native target")
+		if mode == "k8s" {
+			args := args[3:]
+			reissue := len(args) > 1 && args[1] == "--reissue"
+			if reissue {
+				args = slices.Concat(args[:1], args[2:])
+			}
+			invitation = parseInvitation(args)
+			dir := filepath.Join(root, "demo-k8s")
+			_, err := os.Stat(filepath.Join(dir, "state.json"))
+			require(!os.IsNotExist(err), "complete demo setup before inviting a partner")
+			check(err)
+			require(privateDir(dir), "K8s demo STATE must be a directory owned by you with mode 0700")
+			d := driverAt(root, repo, action, dir)
+			d.ctx = ctx
+			k := newKubeEnvironment(ctx, dir, d.traceForward)
+			d.demoEnvironment = k
+			defer k.closeForwards()
+			d.kubeInvite(k, invitation, reissue)
+			return nil
+		}
 		invitation = parseInvitation(args[3:])
 		_, err := os.Stat(filepath.Join(root, "stack.env"))
 		require(os.IsNotExist(err), "demo invite requires the native process stack")

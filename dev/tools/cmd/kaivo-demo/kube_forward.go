@@ -61,9 +61,17 @@ func (k *kubeEnvironment) restartForward(ctx context.Context, service string) er
 	return nil
 }
 
-func (k *kubeEnvironment) startForwards() { k.startServiceForwards(false) }
+type forwardSelection int
 
-func (k *kubeEnvironment) startServiceForwards(smoke bool) {
+const (
+	fullForwards forwardSelection = iota
+	smokeForwards
+	invitationForwards
+)
+
+func (k *kubeEnvironment) startForwards() { k.startServiceForwards(fullForwards) }
+
+func (k *kubeEnvironment) startServiceForwards(selection forwardSelection) {
 	for _, s := range []struct {
 		domain, service string
 		mappings        []string
@@ -76,8 +84,17 @@ func (k *kubeEnvironment) startServiceForwards(smoke bool) {
 		{"ledger", "ledger-pg-rw", []string{fmt.Sprintf("%d:5432", k.base+6)}},
 		{"reconciliation", "reconciliation-pg-rw", []string{fmt.Sprintf("%d:5432", k.base+7)}},
 	} {
-		if smoke && (s.service == "backend" || s.service == "mailpit") {
+		if selection == smokeForwards && (s.service == "backend" || s.service == "mailpit") {
 			continue
+		}
+		if selection == invitationForwards {
+			switch s.service {
+			case "backend":
+				s.mappings = s.mappings[1:] // Only the platform and seller portals.
+			case "mailpit", "business-pg-rw":
+			default:
+				continue
+			}
 		}
 		ns := k.namespaces[s.domain]
 		current, err := k.launchForward(k.ctx, ns, s.service, s.mappings)

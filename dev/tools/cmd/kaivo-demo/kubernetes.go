@@ -381,7 +381,7 @@ const backendKeepAliveInterval = 30 * time.Second
 // Run probes on the polling goroutine so a restart cannot race request dispatch or teardown.
 func (k *kubeEnvironment) pause(delay time.Duration) {
 	end := time.Now().Add(delay)
-	for !k.lastBackend.IsZero() {
+	for !k.lastBackend.IsZero() && k.serviceByAddress[k.local(0)] == "backend" {
 		next := k.lastBackend.Add(backendKeepAliveInterval)
 		if !next.Before(end) {
 			break
@@ -457,33 +457,55 @@ func (k *kubeEnvironment) getLocal(address, path string, limit int64) []byte {
 func (k *kubeEnvironment) fixtureRecord(name string) []byte {
 	return k.getLocal(k.local(4), "/"+name, 32<<20)
 }
-func (k *kubeEnvironment) mailBody(recipient, subject string) []byte {
+
+type mailpitMessage struct {
+	ID, MessageID string
+	To            []struct{ Address string }
+}
+
+func (m mailpitMessage) addressedTo(recipient string) bool {
+	return slices.ContainsFunc(m.To, func(to struct{ Address string }) bool { return to.Address == recipient })
+}
+
+func (k *kubeEnvironment) visitMail(visit func(mailpitMessage) bool) {
 	for start := 0; ; {
 		var page struct {
 			Total    int
-			Messages []struct {
-				ID string
-				To []struct{ Address string }
-			}
+			Messages []mailpitMessage
 		}
-		decode(k.getLocal(k.local(3), fmt.Sprintf("/api/v1/messages?start=%d&limit=50", start), 2<<20), &page)
+		require(decodeJSON(k.getLocal(k.local(3), fmt.Sprintf("/api/v1/messages?start=%d&limit=50", start), 2<<20), &page) == nil, "invalid Mailpit message list")
 		for _, m := range page.Messages {
-			if !slices.ContainsFunc(m.To, func(to struct{ Address string }) bool { return to.Address == recipient }) {
-				continue
-			}
-			require(mailpitID.MatchString(m.ID), "invalid Mailpit message id")
-			var detail struct{ Text string }
-			decode(k.getLocal(k.local(3), "/api/v1/message/"+m.ID, 1<<20), &detail)
-			var body iamMail
-			if json.Unmarshal([]byte(detail.Text), &body) == nil && body.To == recipient && body.Subject == subject {
-				return []byte(detail.Text)
+			if !visit(m) {
+				return
 			}
 		}
 		start += len(page.Messages)
 		if len(page.Messages) == 0 || start >= page.Total {
-			return nil
+			return
 		}
 	}
+}
+
+func (k *kubeEnvironment) mailText(id string) []byte {
+	require(mailpitID.MatchString(id), "invalid Mailpit message id")
+	var detail struct{ Text string }
+	require(decodeJSON(k.getLocal(k.local(3), "/api/v1/message/"+id, 1<<20), &detail) == nil, "invalid Mailpit message")
+	return []byte(detail.Text)
+}
+
+func (k *kubeEnvironment) mailBody(recipient, subject string) []byte {
+	var found []byte
+	k.visitMail(func(m mailpitMessage) bool {
+		if m.addressedTo(recipient) {
+			text := k.mailText(m.ID)
+			var body iamMail
+			if json.Unmarshal(text, &body) == nil && body.To == recipient && body.Subject == subject {
+				found = text
+			}
+		}
+		return found == nil
+	})
+	return found
 }
 
 func (k *kubeEnvironment) syncMerchantKeys() {

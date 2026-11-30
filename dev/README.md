@@ -52,6 +52,27 @@ Use `stack.py demo invite seller EMAIL` for seller portal access. The setup sell
 
 Both commands print the path to `STATE/demo/invitations/<invitation id>.json`. The directory has mode `0700` and each file has mode `0600`. Give the invitee the token privately. They accept the invitation at the origin recorded in the file and enroll their authenticator there. Sellers use TOTP and platform staff use WebAuthn.
 
+#### Kubernetes invitations
+
+Use the private state from a completed Kubernetes setup, a kubectl context for the same cluster and the `AIPAY_DEMO_NS_*` values used at setup. Set the merchant HTTPS origin to the value of `AIPAY_TOTP_ENROLLMENT_ORIGIN` in `backend-config`.
+
+```sh
+export AIPAY_DEMO_TARGET=k8s
+export AIPAY_DEMO_PUBLIC_ORIGIN=https://api.example.com
+kaivo-demo STATE SERVICEKIT invite platform [--reissue] EMAIL ROLE [ROLE...]
+kaivo-demo STATE SERVICEKIT invite seller [--reissue] EMAIL
+```
+
+Both `backend-config` and `iam-config` must set `AIPAY_ENVIRONMENT=development`. Set `AIPAY_PLATFORM_ORIGIN` explicitly in `backend-config`, and also set `AIPAY_SELLER_ORIGIN` for a seller invitation. In `iam-config`, leave `AIPAY_IAM_EMAIL_DIRECTORY` unset and point `AIPAY_IAM_EMAIL_SMTP_ADDR` at `mailpit.<sim namespace>.svc:1025` or `mailpit.<sim namespace>.svc.cluster.local:1025`.
+
+Either Telegram mode works. Administrator 1 issues the invitation. When IAM requires approval for the requested roles, administrator 2 approves it. Seller invitations are limited to the setup seller's email. Mailpit captures the message inside the cluster, so nothing is emailed to the invitee. The driver checks the token anonymously at the matching portal, writes the handoff, then removes every copy of that message from Mailpit (IAM delivers at least once). A cleanup warning means the handoff succeeded and a copy may still be in Mailpit. Repeating the command retries the cleanup.
+
+The command prints only the path to `STATE/demo-k8s/invitations/<invitation id>.json` (file mode `0600`, directory mode `0700`). Give the file to the invitee privately. The token expires at the file's `expires_at`, according to IAM's invitation lifetime (24 hours by default).
+
+Repeat the command to resume an interrupted handoff or see a published invitation's path and current status. To replace an unaccepted invitation, repeat the same request with `--reissue`. The driver revokes a still-live invitation, preserves any old file as `<id>.superseded.json`, and issues a new invitation. This also recovers an undelivered handoff after Mailpit loses its `emptyDir`. For an accepted invitation, manage the account's roles in the admin portal.
+
+Keep ports 8080, 8081 and 8082 on Service `backend` and port 8025 on Service `mailpit`. The driver reaches the admin listener through `kubectl port-forward` to Service `backend` port 8081, so the edge admin IP allowlist does not apply to the driver. The invitee must open the platform origin from an allowed address. The other forwards reach the seller listener on 8082, Mailpit on 8025 and read-only IAM evidence through `business-pg-rw` on 5432. Offline tests exercise the portal and Mailpit contracts. Verifying the deployed Service ports, RBAC, SMTP delivery and invitee access through the edge requires a cluster.
+
 ### Upgrading a stack from before UG-4
 
 Stop the stack, back up the databases, queue and entire private state directory, then move the old state directory out of the prepare target path. devcert reissues all identities each time. Pair the new stack with new databases, cache, queue and demo checkpoints. For a native stack, run `prepare`, `build --workspace` and `migrate` against an empty dedicated PostgreSQL instance. For Compose, rerun `prepare` and use a new Compose project name to create empty volumes (for example, add `-p aipay-ug4` to every command). `--add-missing-credentials` maintains only the older five-service stack. `demo-config` is only for stacks that already have the required identities and databases.
@@ -165,7 +186,7 @@ Use a dedicated development deployment and a separate driver state directory. Se
 |---|---|
 | `AIPAY_DEMO_CHANNELS` | `sim_form_md5,epay_v1`. Set exactly `sim_form_md5` to provision only the MD5 trade and verification packages and accounts. |
 | `AIPAY_DEMO_REGISTRATION_VALIDITY` | `168h`. Go duration from `1h` through `8760h` in whole seconds, used for approvers, credential attestations and seller reviews. |
-| `AIPAY_DEMO_PUBLIC_ORIGIN` | Required for Kubernetes `smoke`. Canonical public HTTPS origin of the merchant API. |
+| `AIPAY_DEMO_PUBLIC_ORIGIN` | Required for Kubernetes `smoke` and `invite`. Canonical public HTTPS origin of the merchant API. |
 | `AIPAY_DEMO_UPSTREAM_ORIGIN` | `http://upstream-sim.<sim namespace>.svc.cluster.local:9080`. Both selected manifests must allow the gateway hostname. HTTPS requires MD5-only selection. |
 | `AIPAY_DEMO_CASHIER_ORIGIN` | `http://127.0.0.1:9080`. An override must match the simulator Secret's `base_url`. An HTTPS upstream requires an HTTPS cashier matching that value. A public HTTPS cashier uses system trust. Simulator control always uses the port-forward. |
 | `AIPAY_DEMO_NOTIFY_ORIGIN` | `http://demo-fixtures.<sim namespace>.svc.cluster.local:8082`. Set this on the driver and the `serve-k8s` Pod. The receiver accepts both the Service Host and this origin's Host. |

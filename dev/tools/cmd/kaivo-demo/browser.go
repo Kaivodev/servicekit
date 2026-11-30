@@ -23,12 +23,20 @@ type browser struct {
 	d                          *driver
 	name, origin, addr, prefix string
 	cookies                    map[string]string
+	ephemeral                  bool
 }
 
 func (d *driver) browser(name string) *browser {
 	if b := d.browsers[name]; b != nil {
 		return b
 	}
+	b := d.newBrowser(name)
+	d.read("cookies/"+name, &b.cookies)
+	d.browsers[name] = b
+	return b
+}
+
+func (d *driver) newBrowser(name string) *browser {
 	b := &browser{d: d, name: name, origin: d.origins.platform, addr: d.addresses().admin, prefix: "/api/v1/platform", cookies: map[string]string{}}
 	if name == "seller" {
 		b.origin = d.origins.seller
@@ -40,8 +48,6 @@ func (d *driver) browser(name string) *browser {
 		b.addr = d.addresses().public
 		b.prefix = ""
 	}
-	d.read("cookies/"+name, &b.cookies)
-	d.browsers[name] = b
 	return b
 }
 
@@ -171,10 +177,14 @@ func (b *browser) readResponse(req *http.Request, label string, res *http.Respon
 			b.cookies[c.Name] = c.Value
 		}
 	}
-	if len(res.Cookies()) > 0 {
+	if len(res.Cookies()) > 0 && !b.ephemeral {
 		b.d.put("cookies/"+b.name, b.cookies)
 	}
-	b.d.trace(fmt.Sprintf("%s %s → HTTP %d · request %s", req.Method, label, res.StatusCode, res.Header.Get("X-Request-ID")))
+	line := fmt.Sprintf("%s %s → HTTP %d", req.Method, label, res.StatusCode)
+	if b.d.scope != "invite" || b.d.native() {
+		line += " · request " + res.Header.Get("X-Request-ID")
+	}
+	b.d.trace(line)
 	return out, nil
 }
 func (b *browser) api(method, path, key string, body object) object {
@@ -256,7 +266,7 @@ func (b *browser) portalAPI(method, path, key string, body object, grant string,
 				stop("dispute registration after release was rejected (missing endpoint or order control state conflict): POST %s returned HTTP %d, business code %d", label, code, env.Code)
 			}
 		}
-		if env.Code == 401 || env.Code == 428 {
+		if !b.ephemeral && (env.Code == 401 || env.Code == 428) {
 			delete(b.d.data, "session-until/"+b.name)
 			b.d.save()
 		}

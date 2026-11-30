@@ -26,7 +26,7 @@ func (d *driver) smoke(fresh bool) {
 	k, _ := d.demoEnvironment.(*kubeEnvironment)
 	startForwards := func() {
 		if k != nil && len(k.forwards) == 0 {
-			k.startServiceForwards(true)
+			k.startServiceForwards(smokeForwards)
 		}
 	}
 	number := d.selectSmokeRun(fresh, startForwards)

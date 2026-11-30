@@ -23,12 +23,17 @@ type invitationRequest struct {
 	SellerAccountID string   `json:"seller_account_id,omitempty"`
 }
 
+func (req invitationRequest) checkpointKey() string {
+	return fmt.Sprintf("partner-invitation/%x", sha256.Sum256(encoded(req)))
+}
+
 type invitationFile struct {
 	invitationRequest
-	InvitationID string    `json:"invitation_id"`
-	Origin       string    `json:"origin"`
-	Token        string    `json:"token"`
-	CreatedAt    time.Time `json:"created_at"`
+	InvitationID string     `json:"invitation_id"`
+	Origin       string     `json:"origin"`
+	Token        string     `json:"token"`
+	CreatedAt    time.Time  `json:"created_at"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 }
 
 var platformRole = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
@@ -86,6 +91,9 @@ func writeInvitation(dir string, invite invitationFile) string {
 	closeErr := f.Close()
 	check(err)
 	check(closeErr)
+	if invite.ExpiresAt != nil {
+		require(time.Now().Before(*invite.ExpiresAt), "no live link can be exported: invitation expired before publication")
+	}
 	check(os.Link(f.Name(), path))
 	return path
 }
@@ -148,8 +156,7 @@ func (d *driver) invitationMailID(email, invitationID string) string {
 	return str(rows[0], "id")
 }
 
-func (d *driver) exportInvitation(req invitationRequest, mailID func(email, invitationID string) string) string {
-	require(d.native(), "demo invite requires the native target")
+func (d *driver) requireInvitationSetup() string {
 	var last result
 	require(d.read("step/setup/"+merchantActivationStep, &last) && last.Status == "ok", "complete demo setup before inviting a partner")
 	for _, name := range []string{"admin1", "admin2"} {
@@ -157,7 +164,12 @@ func (d *driver) exportInvitation(req invitationRequest, mailID func(email, invi
 		d.required("password/" + name)
 		require(d.data["authenticator/"+name] != nil, "missing setup authenticator for "+name)
 	}
-	account := d.required("seller-account")
+	return d.required("seller-account")
+}
+
+func (d *driver) exportInvitation(req invitationRequest, mailID func(email, invitationID string) string) string {
+	require(d.native(), "demo invite requires the native target")
+	account := d.requireInvitationSetup()
 	origin := d.origins.platform
 	requestedEmail := req.Email
 	partner := req.Kind == "seller" && strings.ToLower(req.Email) != strings.ToLower(d.required("seller-email"))
@@ -175,7 +187,7 @@ func (d *driver) exportInvitation(req invitationRequest, mailID func(email, invi
 			req.SellerAccountID = d.partnerSellerAccount(req.Email, account, d.sellerBinding)
 		}
 	}
-	key := fmt.Sprintf("partner-invitation/%x", sha256.Sum256(encoded(req)))
+	key := req.checkpointKey()
 	var published string
 	if !d.read(key+"/published", &published) {
 		published = publishedInvitationID(dir, req)
@@ -201,7 +213,7 @@ func (d *driver) exportInvitation(req invitationRequest, mailID func(email, invi
 			requestID = keys[1]
 		}
 		return d.browser(admin).api("POST", path, requestID, body)
-	})
+	}, nil)
 	delivery := mailID(recipient, invID)
 	require(canonicalID(delivery), "invalid IAM mail ID")
 	token := d.waitForMail(recipient, func() []byte {
