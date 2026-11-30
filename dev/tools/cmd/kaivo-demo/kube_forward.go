@@ -61,7 +61,9 @@ func (k *kubeEnvironment) restartForward(ctx context.Context, service string) er
 	return nil
 }
 
-func (k *kubeEnvironment) startForwards() {
+func (k *kubeEnvironment) startForwards() { k.startServiceForwards(false) }
+
+func (k *kubeEnvironment) startServiceForwards(smoke bool) {
 	for _, s := range []struct {
 		domain, service string
 		mappings        []string
@@ -74,6 +76,9 @@ func (k *kubeEnvironment) startForwards() {
 		{"ledger", "ledger-pg-rw", []string{fmt.Sprintf("%d:5432", k.base+6)}},
 		{"reconciliation", "reconciliation-pg-rw", []string{fmt.Sprintf("%d:5432", k.base+7)}},
 	} {
+		if smoke && (s.service == "backend" || s.service == "mailpit") {
+			continue
+		}
 		ns := k.namespaces[s.domain]
 		current, err := k.launchForward(k.ctx, ns, s.service, s.mappings)
 		check(err)

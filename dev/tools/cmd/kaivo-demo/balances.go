@@ -130,8 +130,10 @@ func (d *driver) balanceSnapshot(label string) object {
 	return d.balanceSnapshotFrom(label, d.readAccountBalances(label))
 }
 
+var feeAccountCodes = []string{"merchant_trade_fee_revenue:USDT", "channel_trade_fee_revenue:USDT", "trade_spread_revenue:USDT"}
+
 func (d *driver) balanceSnapshotFrom(label string, b accountBalances) object {
-	fees := d.rows("ledger", "ledger_balances (three fee accounts)", "SELECT COALESCE(sum(b.balance_units),0)::bigint AS units FROM ledger_accounts a JOIN ledger_balances b ON b.account_id=a.id WHERE a.code IN ('merchant_trade_fee_revenue:USDT','channel_trade_fee_revenue:USDT','trade_spread_revenue:USDT')")
+	fees := d.rows("ledger", "ledger_balances (three fee accounts)", "SELECT COALESCE(sum(b.balance_units),0)::bigint AS units FROM ledger_accounts a JOIN ledger_balances b ON b.account_id=a.id WHERE a.code = ANY($1)", feeAccountCodes)
 	return object{
 		"merchant_bot":        b.merchant,
 		"merchant":            micro(capture(`(?m)^可用 (`+usdtAmount+`)$`, b.merchant)),

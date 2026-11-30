@@ -27,7 +27,10 @@ func validPublicHost(host string) bool {
 }
 
 func (d *driver) loadOrigins(kube *kubeEnvironment) {
-	env := d.env("backend")
+	d.configureOrigins(d.env("backend"), kube)
+}
+
+func (d *driver) configureOrigins(env map[string]string, kube *kubeEnvironment) {
 	d.origins = readPortalOrigins(env)
 	if kube != nil {
 		simCashier, err := url.Parse(kube.cashier)

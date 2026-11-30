@@ -22,8 +22,10 @@ func (d *driver) rows(owner, source, query string, args ...any) []object {
 }
 
 func (d *driver) queryRows(parent context.Context, owner, source, query string, args ...any) ([]object, error) {
-	if k, ok := d.demoEnvironment.(*kubeEnvironment); ok {
-		return k.queryRows(parent, owner, source, query, args...)
+	if env, ok := d.demoEnvironment.(interface {
+		queryRows(context.Context, string, string, string, ...any) ([]object, error)
+	}); ok {
+		return env.queryRows(parent, owner, source, query, args...)
 	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()

@@ -165,6 +165,7 @@ Use a dedicated development deployment and a separate driver state directory. Se
 |---|---|
 | `AIPAY_DEMO_CHANNELS` | `sim_form_md5,epay_v1`. Set exactly `sim_form_md5` to provision only the MD5 trade and verification packages and accounts. |
 | `AIPAY_DEMO_REGISTRATION_VALIDITY` | `168h`. Go duration from `1h` through `8760h` in whole seconds, used for approvers, credential attestations and seller reviews. |
+| `AIPAY_DEMO_PUBLIC_ORIGIN` | Required for Kubernetes `smoke`. Canonical public HTTPS origin of the merchant API. |
 | `AIPAY_DEMO_UPSTREAM_ORIGIN` | `http://upstream-sim.<sim namespace>.svc.cluster.local:9080`. Both selected manifests must allow the gateway hostname. HTTPS requires MD5-only selection. |
 | `AIPAY_DEMO_CASHIER_ORIGIN` | `http://127.0.0.1:9080`. An override must match the simulator Secret's `base_url`. An HTTPS upstream requires an HTTPS cashier matching that value. A public HTTPS cashier uses system trust. Simulator control always uses the port-forward. |
 | `AIPAY_DEMO_NOTIFY_ORIGIN` | `http://demo-fixtures.<sim namespace>.svc.cluster.local:8082`. Set this on the driver and the `serve-k8s` Pod. The receiver accepts both the Service Host and this origin's Host. |
@@ -216,6 +217,23 @@ rules:
 `kaivo-stagingseed coverage` prints the same manifest offline. Each refresh covers one hour from generation. Forced server-side apply as `kaivo-coverage` transfers ownership of only `data.coverage.json`. The four-key `market` procedure above can run later and reclaim that key while preserving other fields and market history. Reconciliation refuses development coverage files in production.
 
 For owner URIs with a Pod-local `sslrootcert`, the driver reads `<domain>-pg-ca/ca.crt` and verifies the URI hostname over the loopback forward. CI can exercise the TLS and HTTP paths locally. Live cluster RBAC and field ownership, the deployed CNPG CA and hostname, and real Telegram delivery require deployment validation.
+
+### Smoke after switching to real Telegram
+
+Use the existing setup state, funded seller, V2 merchant application and notification fixture. Run with the demo merchant and seller idle. Keep routing configuration stable during the run. The enabled simulator account must be the only channel account whose alipay amount range includes 1.00 CNY.
+
+```sh
+# Kubernetes: keep the namespace, simulator, cashier and notify settings used at setup.
+export AIPAY_DEMO_TARGET=k8s
+export AIPAY_DEMO_PUBLIC_ORIGIN=https://api.example.com
+kaivo-demo "$STATE" "$SERVICEKIT" smoke -o smoke.json
+```
+
+On native, leave `AIPAY_DEMO_PUBLIC_ORIGIN` unset and use the same command with the native state. The driver uses the scenario's local public listener and merchant or domain-pool Host. On Kubernetes, signed merchant requests use the public origin with system TLS roots and direct connections. A redirect, HTTP 421 or a `Kaivo-API-Base` header stops the run. Check the ingress assignment and saved order before resuming. Kaivo cashier links use their configured HTTPS cashier host. The simulator cashier uses `AIPAY_DEMO_CASHIER_ORIGIN`. Simulator control, fixture evidence and database reads still use port-forwards. Smoke refreshes demo market inputs only when payment's configuration sets `AIPAY_PAYMENT_DEV_RATE_FILE`. Otherwise the running market feed must supply a fresh quote.
+
+The ten report steps cover the simulator configuration, idle baseline, signed V2 create, actual channel account and amount, reservation, simulator payment, independent release after the risk deadline, balance deltas, verified fixture notification and signed paid query. Ledger balances use micro-USDT. For escrow Q, merchant proceeds N and fees F, the required changes are seller −Q, merchant +N and the three fee accounts together +F. Signed merchant info must agree with ledger before and after payment. The report identifies acknowledged simulator callbacks. Payment can take ten minutes to query an unpaid order. Smoke allows twelve minutes for that query and ledger verification. A verified payment advanced by query also passes. Callback reception is proved only when an acknowledgement appears. Telegram, portal sessions, EPay V1 and its IP allowlist are outside this check.
+
+Each successful invocation leaves Markdown and JSON in `reports/smoke/<merchant-order-number>.*` under the target's driver directory and clears its private run checkpoints. `-o FILE` also exports Markdown, or JSON for a `.json` filename. Repeat `smoke` to resume the order in `smoke/current` using its saved baseline. An ambiguous create is sent at most three times per invocation, always with the same merchant order number. After success, the next invocation creates a fresh order. To abandon a failed run, use `kaivo-demo STATE SERVICEKIT smoke --new [-o FILE]`. The driver refuses while the saved order is RESERVED and records the abandoned merchant order number when starting its replacement.
 
 ### Kubernetes gateway overlay
 

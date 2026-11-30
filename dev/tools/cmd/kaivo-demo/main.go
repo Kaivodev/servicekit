@@ -35,12 +35,12 @@ func executeContext(ctx context.Context, args []string) (err error) {
 		}
 	}
 	var output string
-	if len(args) >= 5 && (args[2] == "setup" || args[2] == "run") && args[len(args)-2] == "-o" {
+	if len(args) >= 5 && (args[2] == "setup" || args[2] == "run" || args[2] == "smoke") && args[len(args)-2] == "-o" {
 		output = args[len(args)-1]
 		require(output != "", "-o requires a report filename")
 		args = args[:len(args)-2]
 	}
-	require(len(args) >= 3 && (len(args) <= 4 || args[2] == "invite"), "usage: kaivo-demo STATE SERVICEKIT serve|setup [phase] [-o FILE]|run SCENARIO [-o FILE]|invite platform EMAIL ROLE...|invite seller EMAIL\nNative ledger scenarios: ledger-read-only-exit, ledger-carryover, ledger-adjustment, ledger-approvals-inbox")
+	require(len(args) >= 3 && (len(args) <= 4 || args[2] == "invite"), "usage: kaivo-demo STATE SERVICEKIT serve|setup [phase] [-o FILE]|run SCENARIO [-o FILE]|smoke [--new] [-o FILE]|invite platform EMAIL ROLE...|invite seller EMAIL\nNative ledger scenarios: ledger-read-only-exit, ledger-carryover, ledger-adjustment, ledger-approvals-inbox")
 	root, e := filepath.Abs(args[0])
 	check(e)
 	repo, e := filepath.Abs(args[1])
@@ -67,6 +67,9 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	target := ""
 	if len(args) == 4 {
 		target = args[3]
+	}
+	if action == "smoke" {
+		require(len(args) == 3 || target == "--new", "usage: kaivo-demo STATE SERVICEKIT smoke [--new] [-o FILE]")
 	}
 	funding := mode == "k8s" && (target == "deposits" || target == "deposit")
 	scope := action
@@ -144,6 +147,9 @@ func executeContext(ctx context.Context, args []string) (err error) {
 		d.syncMerchantKeys()
 	})
 	switch action {
+	case "smoke":
+		d.smoke(target == "--new")
+		scope = d.history.Scenario
 	case "invite":
 		loadOrigins()
 		fmt.Println(d.exportInvitation(invitation, d.invitationMailID))

@@ -122,6 +122,7 @@ type driver struct {
 	output                 string
 	liveEPay               bool
 	pool                   poolHosts
+	publicOrigin           string // Kubernetes smoke merchant API. Enables direct HTTPS for allowed Kaivo cashier hosts.
 	poolPublicAddr         string // Native public listener override.
 	data                   map[string]json.RawMessage
 	history                report
@@ -367,6 +368,12 @@ func driverAt(root, repo, scope, dir string) *driver {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		check(e)
 	}
+	d.loadReport()
+	return d
+}
+
+func (d *driver) loadReport() {
+	scope := d.history.Scenario
 	previous, e := os.ReadFile(filepath.Join(d.dir, "reports", scope+".json"))
 	if e == nil {
 		var saved report
@@ -377,5 +384,4 @@ func driverAt(root, repo, scope, dir string) *driver {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		check(e)
 	}
-	return d
 }

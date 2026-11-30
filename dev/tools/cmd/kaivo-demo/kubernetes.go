@@ -429,10 +429,16 @@ func (k *kubeEnvironment) checkCashierOrigin() {
 		"upstream-sim-private/config.json base_url must match "+cashierOriginKey)
 }
 
+func newPublicClient() *http.Client {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+	return &http.Client{Transport: tr, Timeout: localHTTP.Timeout, CheckRedirect: localHTTP.CheckRedirect}
+}
+
+var publicHTTP = newPublicClient()
+
 func (k *kubeEnvironment) cashierClient() (*http.Client, string) {
 	if strings.HasPrefix(k.cashier, "https://") {
-		tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
-		return &http.Client{Transport: tr, Timeout: localHTTP.Timeout, CheckRedirect: localHTTP.CheckRedirect}, ""
+		return newPublicClient(), ""
 	}
 	return localHTTP, net.JoinHostPort("127.0.0.1", strconv.Itoa(k.simPort))
 }
@@ -481,8 +487,16 @@ func (k *kubeEnvironment) mailBody(recipient, subject string) []byte {
 }
 
 func (k *kubeEnvironment) syncMerchantKeys() {
-	token := k.field(k.namespaces["business"], "secret", "backend-private", "bot-token")
-	env := k.env("backend")
+	k.installMerchantKeys(k.field(k.namespaces["business"], "secret", "backend-private", "bot-token"), k.env("backend"))
+}
+
+// The fixture keeps its verification keys in memory, so a restarted Pod needs
+// them again. Smoke uses the fixture's own token and no backend bot secrets.
+func (k *kubeEnvironment) installSmokeKeys(backend map[string]string) {
+	k.installMerchantKeys(k.field(k.namespaces["sim"], "secret", "demo-fixtures-private", "bot-token"), backend)
+}
+
+func (k *kubeEnvironment) installMerchantKeys(token []byte, env map[string]string) {
 	cfg := fixtureConfig{Webhook: env["AIPAY_TELEGRAM_WEBHOOK_URL"]}
 	if cfg.Webhook == "" {
 		cfg.Webhook = readPortalOrigins(env).merchant + "/telegram/webhook"

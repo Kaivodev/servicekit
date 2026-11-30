@@ -356,6 +356,12 @@ func TestKubeFixtureCredentialHandoff(t *testing.T) {
 	if strings.Contains(calls, "sentinel") || strings.Contains(calls, `"exec"`) {
 		t.Fatal("credential handoff arguments")
 	}
+	check(os.Remove(filepath.Join(k.dir, "calls")))
+	k.installSmokeKeys(k.configs["backend"])
+	calls = string(file(filepath.Join(k.dir, "calls")))
+	if !strings.Contains(calls, "demo-fixtures-private") || strings.Contains(calls, "backend-private") || strings.Contains(calls, "sentinel") {
+		t.Fatal("smoke handoff must use only the fixture token", calls)
+	}
 	entries, e := os.ReadDir(k.dir)
 	if e != nil {
 		t.Fatal(e)

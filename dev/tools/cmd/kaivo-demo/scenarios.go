@@ -187,12 +187,16 @@ func (d *driver) createParams(number, amount string) url.Values {
 // endpoint.
 func (t tradeRun) readOrderRoute() (order, code, money, tradeNo string) {
 	d := t.d
-	rows := d.rows("payment", "payment_orders", `SELECT id::text AS order_id,trade_no,channel_code,channel_account_id,
-		(data#>>'{snapshot,trade,quote,fiat_amount}')::bigint AS amount_minor FROM payment_orders
-		WHERE account_id=$1 AND application_id=$2 AND out_trade_no=$3`, d.required("merchant-account"), d.required("app/"+t.proto), t.number)
+	rows := d.orderRouteRows(t.proto, t.number)
 	require(len(rows) == 1, "order for merchant number not found")
 	order, code, money = t.checkOrderRoute(rows[0])
 	return order, code, money, str(rows[0], "trade_no")
+}
+
+func (d *driver) orderRouteRows(proto, number string) []object {
+	return d.rows("payment", "payment_orders", `SELECT id::text AS order_id,trade_no,channel_code,channel_account_id,
+		(data#>>'{snapshot,trade,quote,fiat_amount}')::bigint AS amount_minor FROM payment_orders
+		WHERE account_id=$1 AND application_id=$2 AND out_trade_no=$3`, d.required("merchant-account"), d.required("app/"+proto), number)
 }
 
 func (t tradeRun) checkOrderRoute(row object) (order, code, money string) {
@@ -303,31 +307,45 @@ func (t tradeRun) paid(copies int) {
 func (t tradeRun) observePaid(copies int) {
 	d := t.d
 	d.waitFor("acknowledged callback copies and ledger OrderPaid", 60*time.Second, func() bool {
-		var rows []object
-		decode(d.sim("GET", "/__test/deliveries", nil), &rows)
-		matches := []object{}
-		event := ""
-		for _, r := range rows {
-			if r["account_id"] == simulatorAccount(t.channel) && r["order_id"] == t.order && r["ack"] == true {
-				if event == "" {
-					event = str(r, "event_id")
-				}
+		matches := t.acknowledgedCallbacks()
+		if len(matches) > 0 {
+			event := str(matches[0], "event_id")
+			for _, r := range matches[1:] {
 				require(str(r, "event_id") == event, "callback copy event ID mismatch")
-				matches = append(matches, r)
 			}
 		}
 		v := d.ledgerTrade(t.order)
 		if len(matches) >= copies && v["paid_verified_at"] != nil {
-			paid := d.rows("ledger", "ledger_trade_payments", "SELECT source_event_id,source_sequence,expected_version,paid_verified_at,encode(query_evidence_sha256,'hex') AS query_evidence_sha256 FROM ledger_trade_payments WHERE order_id=$1", t.order)
-			events := d.rows("payment", "payment_outbox", "SELECT event_id,sequence FROM payment_outbox WHERE event_type='OrderPaid' AND order_id=$1", t.order)
-			require(len(paid) == 1 && len(events) == 1 && paid[0]["source_event_id"] == events[0]["event_id"] && paid[0]["source_sequence"] == events[0]["sequence"], "OrderPaid evidence mismatch")
-			d.evidence("active_query_and_OrderPaid", paid)
+			require(t.recordPaidEvidence(), "OrderPaid evidence mismatch")
 			d.evidence("upstream_callbacks", matches)
 			d.chainEvidence(t.order)
 			return true
 		}
 		return false
 	})
+}
+func (t tradeRun) acknowledgedCallbacks() []object {
+	d := t.d
+	var rows []object
+	decode(d.sim("GET", "/__test/deliveries", nil), &rows)
+	matches := []object{}
+	for _, r := range rows {
+		if r["account_id"] == simulatorAccount(t.channel) && r["order_id"] == t.order && r["ack"] == true {
+			matches = append(matches, r)
+		}
+	}
+	return matches
+}
+func (t tradeRun) recordPaidEvidence() bool {
+	d := t.d
+	paid := d.rows("ledger", "ledger_trade_payments", "SELECT source_event_id,source_sequence,expected_version,paid_verified_at,encode(query_evidence_sha256,'hex') AS query_evidence_sha256 FROM ledger_trade_payments WHERE order_id=$1", t.order)
+	events := d.rows("payment", "payment_outbox", "SELECT event_id,sequence FROM payment_outbox WHERE event_type='OrderPaid' AND order_id=$1", t.order)
+	if len(paid) == 0 || len(events) == 0 {
+		return false
+	}
+	require(len(paid) == 1 && len(events) == 1 && paid[0]["source_event_id"] == events[0]["event_id"] && paid[0]["source_sequence"] == events[0]["sequence"], "OrderPaid evidence mismatch")
+	d.evidence("active_query_and_OrderPaid", paid)
+	return true
 }
 func (t tradeRun) terminal(status string) object {
 	return t.terminalWithin(status, 2*time.Minute)
@@ -379,9 +397,13 @@ func (t tradeRun) finish(released bool) object {
 	return after
 }
 
-func checkBalanceDelta(before, after object, seller, merchant, fees int64) {
+func checkBalanceDelta(before, after object, seller, merchant, fees int64, detail ...string) {
+	msg := "unexpected change in the seller's available balance, the merchant's available balance or the total balance of the three fee accounts"
+	if len(detail) > 0 {
+		msg += ". " + detail[0]
+	}
 	require(num(after, "seller")-num(before, "seller") == seller && num(after, "merchant")-num(before, "merchant") == merchant &&
-		num(after, "ledger_fee_accounts")-num(before, "ledger_fee_accounts") == fees, "unexpected change in the seller's available balance, the merchant's available balance or the total balance of the three fee accounts")
+		num(after, "ledger_fee_accounts")-num(before, "ledger_fee_accounts") == fees, msg)
 }
 func (t tradeRun) release() object { return t.releaseStep(true) }
 
@@ -390,18 +412,7 @@ func (t tradeRun) release() object { return t.releaseStep(true) }
 func (t tradeRun) releaseStep(balances bool) object {
 	step := t.step("风控到期与独立放币", func() {
 		h := t.terminal("RELEASED")
-		require(h["risk_release_at"] != nil && num(h, "released_seq") > num(h, "reserve_seq"), "missing release journal")
-		auth := t.d.rows("reconciliation", "reconciliation_authorizations/outbox", "SELECT a.authorization_id,a.control_version,a.issued_at,o.sequence FROM reconciliation_authorizations a JOIN reconciliation_outbox o ON o.event_id=a.authorization_id WHERE a.order_id=$1 AND a.event_type='TradeReleaseAuthorized'", t.order)
-		require(len(auth) == 1, "expected one independent release authorization")
-		issued, e := time.Parse(time.RFC3339Nano, str(auth[0], "issued_at"))
-		check(e)
-		require(!issued.Before(riskReleaseAt(h)), "release authorization predates risk deadline")
-		calls := t.d.rows("reconciliation", "reconciliation_verification_evidence", "SELECT id,verified_at FROM reconciliation_verification_evidence WHERE order_id=$1 AND eligible AND operation='query_payment' AND convert_from(record_json,'UTF8')::jsonb->>'Outcome'='paid'", t.order)
-		require(len(calls) > 0, "missing independent paid verification")
-		t.d.evidence("reconciliation_release", auth)
-		if t.d.liveEPay {
-			t.d.evidence("independent_paid_observations", calls)
-		}
+		t.checkRelease(h, t.d.liveEPay)
 		if balances {
 			t.finish(true)
 		}
@@ -411,19 +422,37 @@ func (t tradeRun) releaseStep(balances bool) object {
 	}
 	return obj(step.Evidence["after"])
 }
+func (t tradeRun) checkRelease(h object, recordObservations bool) {
+	require(h["risk_release_at"] != nil && num(h, "released_seq") > num(h, "reserve_seq"), "missing release journal")
+	auth := t.d.rows("reconciliation", "reconciliation_authorizations/outbox", "SELECT a.authorization_id,a.control_version,a.issued_at,o.sequence FROM reconciliation_authorizations a JOIN reconciliation_outbox o ON o.event_id=a.authorization_id WHERE a.order_id=$1 AND a.event_type='TradeReleaseAuthorized'", t.order)
+	require(len(auth) == 1, "expected one independent release authorization")
+	issued, e := time.Parse(time.RFC3339Nano, str(auth[0], "issued_at"))
+	check(e)
+	require(!issued.Before(riskReleaseAt(h)), "release authorization predates risk deadline")
+	calls := t.d.rows("reconciliation", "reconciliation_verification_evidence", "SELECT id,verified_at FROM reconciliation_verification_evidence WHERE order_id=$1 AND eligible AND operation='query_payment' AND convert_from(record_json,'UTF8')::jsonb->>'Outcome'='paid'", t.order)
+	require(len(calls) > 0, "missing independent paid verification")
+	t.d.evidence("reconciliation_release", auth)
+	if recordObservations {
+		t.d.evidence("independent_paid_observations", calls)
+	}
+}
 func (t tradeRun) notify() {
 	t.step("商户验签回执", func() {
-		t.d.waitFor("signed merchant notification", 90*time.Second, func() bool {
-			var rs []receipt
-			decode(t.d.fixtureRecord("notifications.json"), &rs)
-			for _, r := range rs {
-				if r.MerchantOrder == t.number && r.Trade == t.d.required("trade-no/"+t.d.scope+"/"+t.name) && r.Money == t.amount && r.PID == t.d.required("pid/"+t.proto) {
-					t.d.evidence("merchant_receipt", r)
-					return true
-				}
+		t.awaitNotification(t.d.required("trade-no/" + t.d.scope + "/" + t.name))
+	})
+}
+
+func (t tradeRun) awaitNotification(tradeNo string) {
+	t.d.waitFor("signed merchant notification", 90*time.Second, func() bool {
+		var rs []receipt
+		decode(t.d.fixtureRecord("notifications.json"), &rs)
+		for _, r := range rs {
+			if r.MerchantOrder == t.number && r.Trade == tradeNo && r.Money == t.amount && r.PID == t.d.required("pid/"+t.proto) {
+				t.d.evidence("merchant_receipt", r)
+				return true
 			}
-			return false
-		})
+		}
+		return false
 	})
 }
 

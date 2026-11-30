@@ -68,9 +68,15 @@ func (d *driver) cashierRequest(ctx context.Context, method, path string, page c
 	if method == http.MethodPost {
 		body = strings.NewReader(url.Values{"token": {page.token}}.Encode())
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+d.addresses().public+path, body)
+	base, client := "http://"+d.addresses().public, localHTTP
+	if d.publicOrigin != "" {
+		base, client = page.origin, publicHTTP
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	check(err)
-	req.Host = strings.TrimPrefix(page.origin, "https://")
+	if d.publicOrigin == "" {
+		req.Host = strings.TrimPrefix(page.origin, "https://")
+	}
 	req.Header.Set("User-Agent", desktopAgent)
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -83,7 +89,7 @@ func (d *driver) cashierRequest(ctx context.Context, method, path string, page c
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}
-	res, err := d.doHTTP(localHTTP, req)
+	res, err := d.doHTTP(client, req)
 	if err != nil {
 		check(ctx.Err())
 		stop("cashier API transport failed")

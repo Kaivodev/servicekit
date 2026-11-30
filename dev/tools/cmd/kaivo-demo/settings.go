@@ -12,6 +12,7 @@ import (
 const (
 	allChannels         = md5Channel + "," + epayChannel
 	defaultValidity     = 168 * time.Hour
+	publicOriginKey     = "AIPAY_DEMO_PUBLIC_ORIGIN"
 	upstreamOriginKey   = "AIPAY_DEMO_UPSTREAM_ORIGIN"
 	cashierOriginKey    = "AIPAY_DEMO_CASHIER_ORIGIN"
 	notifyOriginKey     = "AIPAY_DEMO_NOTIFY_ORIGIN"
@@ -23,7 +24,7 @@ func checkTargetSettings(kube, serving bool) {
 	if kube {
 		return
 	}
-	for _, key := range []string{upstreamOriginKey, cashierOriginKey, notifyOriginKey, callbackCIDRsKey, backendApproversKey} {
+	for _, key := range []string{publicOriginKey, upstreamOriginKey, cashierOriginKey, notifyOriginKey, callbackCIDRsKey, backendApproversKey} {
 		_, set := os.LookupEnv(key)
 		require(!set || serving && key == notifyOriginKey, key+" requires AIPAY_DEMO_TARGET=k8s")
 	}

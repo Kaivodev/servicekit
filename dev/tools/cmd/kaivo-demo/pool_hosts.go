@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"path"
 )
@@ -82,13 +83,20 @@ func (b *browser) doEPay(req *http.Request, host string) (*http.Response, error)
 // Backend owns the current ingress assignment. Stop on a rotation hint even
 // when the response body is incomplete and the create could otherwise be retried.
 func checkEPayPool(host string, code int, headers http.Header) {
+	if msg := epayPoolProblem(host, code, headers); msg != "" {
+		stop("%s", msg)
+	}
+}
+
+func epayPoolProblem(host string, code int, headers http.Header) string {
 	if host == "" {
-		return
+		return ""
 	}
 	if headers.Get("Kaivo-API-Base") != "" {
-		stop("EPay host %s returned Kaivo-API-Base (HTTP %d). Check the current ingress assignment and order outcome before retrying", host, code)
+		return fmt.Sprintf("EPay host %s returned Kaivo-API-Base (HTTP %d). Check the current ingress assignment and order outcome before retrying", host, code)
 	}
 	if code == http.StatusMisdirectedRequest {
-		stop("EPay host %s returned HTTP 421. Check the current ingress state and merchant assignment", host)
+		return fmt.Sprintf("EPay host %s returned HTTP 421. Check the current ingress state and merchant assignment", host)
 	}
+	return ""
 }
