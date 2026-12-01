@@ -284,6 +284,7 @@ def main():
     demo.add_parser("setup").add_argument("target", nargs="?", help="setup phase")
     run = demo.add_parser("run")
     run.add_argument("target", help="demo scenario")
+    run.add_argument("--rerun", metavar="TAG")
     run.add_argument("-o", dest="report", metavar="FILE")
     invite = demo.add_parser("invite").add_subparsers(dest="kind", required=True)
     platform = invite.add_parser("platform")
@@ -300,6 +301,8 @@ def main():
             cmd.extend([args.kind, args.email, *getattr(args, "roles", [])])
         elif getattr(args, "target", None):
             cmd.append(args.target)
+        if args.command == "run" and args.rerun is not None:
+            cmd.extend(["--rerun", args.rerun])
         if args.command == "run" and args.report is not None:
             cmd.extend(["-o", args.report])
         os.execve(cmd[0], cmd, os.environ | {"GOWORK": "off"})

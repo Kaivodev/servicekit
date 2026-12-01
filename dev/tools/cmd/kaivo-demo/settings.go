@@ -11,6 +11,8 @@ import (
 
 const (
 	allChannels         = md5Channel + "," + epayChannel
+	riskHoldKey         = "AIPAY_DEMO_RISK_HOLD"
+	defaultRiskHold     = 2 * time.Minute
 	defaultValidity     = 168 * time.Hour
 	publicOriginKey     = "AIPAY_DEMO_PUBLIC_ORIGIN"
 	upstreamOriginKey   = "AIPAY_DEMO_UPSTREAM_ORIGIN"
@@ -24,7 +26,7 @@ func checkTargetSettings(kube, serving bool) {
 	if kube {
 		return
 	}
-	for _, key := range []string{publicOriginKey, upstreamOriginKey, cashierOriginKey, notifyOriginKey, callbackCIDRsKey, backendApproversKey} {
+	for _, key := range []string{publicOriginKey, upstreamOriginKey, cashierOriginKey, notifyOriginKey, callbackCIDRsKey, backendApproversKey, riskHoldKey} {
 		_, set := os.LookupEnv(key)
 		require(!set || serving && key == notifyOriginKey, key+" requires AIPAY_DEMO_TARGET=k8s")
 	}
@@ -35,6 +37,31 @@ func registrationDuration(raw string) time.Duration {
 	require(err == nil && v >= time.Hour && v <= 8760*time.Hour && v%time.Second == 0,
 		"AIPAY_DEMO_REGISTRATION_VALIDITY must be a whole number of seconds from 1h to 8760h")
 	return v
+}
+
+func riskHoldDuration(raw string) time.Duration {
+	v, err := time.ParseDuration(raw)
+	require(err == nil && v >= defaultRiskHold && v <= time.Hour && v%time.Second == 0,
+		riskHoldKey+" must be a whole number of seconds from 2m to 1h")
+	return v
+}
+
+func (d *driver) riskHold() time.Duration {
+	if d.native() {
+		return 20 * time.Second
+	}
+	hold := defaultRiskHold
+	raw, explicit := os.LookupEnv(riskHoldKey)
+	if explicit {
+		hold = riskHoldDuration(raw)
+	}
+	saved := defaultRiskHold.String()
+	if d.read("risk-hold", &saved) || d.data["registry-start"] != nil {
+		previous := riskHoldDuration(saved)
+		require(!explicit || previous == hold, "saved risk hold is "+previous.String())
+		return previous
+	}
+	return hold
 }
 
 // Each channel code can have only one account. Creating a second stops callbacks
@@ -81,8 +108,12 @@ func (d *driver) pinSettings(action, target string) {
 		require(!set || previous == validity, "saved registrations use "+previous.String())
 		validity = previous
 	}
+	hold := d.riskHold()
 	d.selection = d.value("channels", func() string { return selection })
 	d.value("registration-validity", func() string { return validity.String() })
+	if !d.native() {
+		d.value("risk-hold", func() string { return hold.String() })
+	}
 	d.validity = validity
 }
 

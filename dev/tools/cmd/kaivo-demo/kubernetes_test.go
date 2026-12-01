@@ -247,7 +247,7 @@ func TestKubeForwards(t *testing.T) {
 			}
 			want := ""
 			if fail != "" {
-				want = fmt.Sprintf("port-forward for ledger-pg-rw exited before binding %d:5432", k.base+6)
+				want = fmt.Sprintf("port-forward for ledger-pg-rw exited before binding %d:5432: exit code 1: bind … failed", k.base+6)
 				if _, err := os.Stat(filepath.Join(k.dir, "failed-forward")); err != nil {
 					t.Fatalf("expected %s to trigger FAIL_FORWARD, got %q", fail, msg)
 				}

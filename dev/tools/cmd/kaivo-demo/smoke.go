@@ -46,6 +46,7 @@ func (d *driver) smoke(fresh bool) {
 	})
 	before := obj(d.active.Evidence["balances_usdt_micro"])
 	d.step("Create", func() {
+		d.refreshStaleMarket()
 		params := d.createParams(number, smokeAmount)
 		params.Set("name", "Demo smoke payment")
 		reply := d.smokeEPay("/api/pay/create", params)

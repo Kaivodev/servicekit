@@ -483,7 +483,8 @@ else:
             (Path(tmp) / "prepared").touch()
             for args in (["invite", "platform", "p@demo.test", "risk", "finance"],
                          ["invite", "seller", "s@demo.test"], ["setup"], ["setup", "iam"],
-                         ["serve"], ["run", "main", "-o", "report.md"]):
+                         ["serve"], ["run", "main", "-o", "report.md"],
+                         ["run", "main", "--rerun", "r1", "-o", "report.md"]):
                 with self.subTest(args=args), patch.object(sys, "argv", ["stack.py", "demo", *args]), \
                      patch("os.execve", side_effect=SystemExit) as execute:
                     with self.assertRaises(SystemExit):

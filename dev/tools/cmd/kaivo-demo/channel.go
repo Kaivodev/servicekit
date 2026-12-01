@@ -52,13 +52,6 @@ func unpaidTimeoutSeconds(raw string) int64 {
 	return int64((ttl + time.Hour + time.Second - 1) / time.Second)
 }
 
-func (d *driver) riskHold() time.Duration {
-	if d.native() {
-		return 20 * time.Second
-	}
-	return 120 * time.Second
-}
-
 func (d *driver) approveChannelRisk(variant, channel, effectiveAt string) {
 	label := channelKey(variant, "risk")
 	policy := d.approveRiskVersion(label, d.key(label), channel, effectiveAt, 0, 60)
@@ -132,6 +125,29 @@ func (d *driver) channels() {
 	}
 }
 
+func (d *driver) channelConfiguration(spec channelSpec, channel, code, ref, sha string, enabled bool) object {
+	seller := d.required("seller-account")
+	// Submit the digest that payment will independently read and verify.
+	var reviews []object
+	decode(d.input("seller-reviews.json"), &reviews)
+	var digest []byte
+	for _, r := range reviews {
+		if r["seller_account_id"] == seller {
+			var e error
+			digest, e = hex.DecodeString(str(r, "review_sha256"))
+			check(e)
+		}
+	}
+	require(len(digest) == 32, "payment requires a verified seller review in its configured development seller reviews file")
+	return object{
+		"channel_account_id": channel, "channel_code": code, "name": spec.name, "seller_account_id": seller,
+		"seller_review_sha256": b64.EncodeToString(digest), "payment_methods": []string{"alipay"}, "fiat_currency": "CNY",
+		"min_amount_fiat_minor": spec.minAmount, "max_amount_fiat_minor": spec.maxAmount, "daily_limit_fiat_minor": "100000000",
+		"priority": spec.priority, "weight": 1, "config_json": b64.EncodeToString(encoded(spec.tradeConfig)), "enabled": enabled, "callback_source_cidrs": d.callbackCIDRs(),
+		"credentials_ref": ref, "credentials_sha256": sha,
+	}
+}
+
 func (d *driver) setupChannel(variant string) {
 	live := variant == liveVariant
 	code := variant
@@ -170,8 +186,6 @@ func (d *driver) setupChannel(variant string) {
 		d.put(key("trade-digest"), verifiedCredentialDigest(r, b))
 		d.put(key("trade-ref"), str(r, "credentials_ref"))
 	})
-	seller := d.required("seller-account")
-	conf := b64.EncodeToString(encoded(spec.tradeConfig))
 	effect := func() string {
 		return time.Now().UTC().Add(90 * time.Second).Truncate(time.Second).Format(time.RFC3339)
 	}
@@ -184,25 +198,7 @@ func (d *driver) setupChannel(variant string) {
 		})
 	}
 	config := func(enabled bool) object {
-		// Submit the digest that payment will independently read and verify.
-		var reviews []object
-		decode(d.input("seller-reviews.json"), &reviews)
-		var digest []byte
-		for _, r := range reviews {
-			if r["seller_account_id"] == seller {
-				var e error
-				digest, e = hex.DecodeString(str(r, "review_sha256"))
-				check(e)
-			}
-		}
-		require(len(digest) == 32, "payment requires a verified seller review in its configured development seller reviews file")
-		return object{
-			"channel_account_id": ch, "channel_code": code, "name": spec.name, "seller_account_id": seller,
-			"seller_review_sha256": b64.EncodeToString(digest), "payment_methods": []string{"alipay"}, "fiat_currency": "CNY",
-			"min_amount_fiat_minor": spec.minAmount, "max_amount_fiat_minor": spec.maxAmount, "daily_limit_fiat_minor": "100000000",
-			"priority": spec.priority, "weight": 1, "config_json": conf, "enabled": enabled, "callback_source_cidrs": d.callbackCIDRs(),
-			"credentials_ref": d.required(key("trade-ref")), "credentials_sha256": d.required(key("trade-digest")),
-		}
+		return d.channelConfiguration(spec, ch, code, d.required(key("trade-ref")), d.required(key("trade-digest")), enabled)
 	}
 	step("卖方通道绑定", func() {
 		submit("channel", "channel-accounts", object{"change": object{"configuration": config(false), "expected_control_version": 0}})

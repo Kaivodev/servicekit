@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"strings"
 	"syscall"
@@ -141,7 +140,8 @@ func (k *kubeEnvironment) forward(parent context.Context, ns, service string, ma
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = 2 * time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stderr = io.Discard
+	var tail stderrTail
+	cmd.Stderr = &tail
 	out, e := cmd.StdoutPipe()
 	if e != nil {
 		return nil, e
@@ -151,6 +151,7 @@ func (k *kubeEnvironment) forward(parent context.Context, ns, service string, ma
 	}
 	f := &forward{done: make(chan struct{}), signal: func(sig syscall.Signal) { syscall.Kill(-cmd.Process.Pid, sig) }}
 	ready := make(chan struct{})
+	var exitErr error // Published by closing f.done.
 	go func() {
 		pending := map[string]bool{}
 		for _, mapping := range mappings {
@@ -166,18 +167,18 @@ func (k *kubeEnvironment) forward(parent context.Context, ns, service string, ma
 				}
 			}
 		}
-		cmd.Wait()
+		exitErr = cmd.Wait()
 		close(f.done)
 	}()
-	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
+	ctx, cancel := context.WithTimeoutCause(parent, 25*time.Second, commandTimedOut)
 	defer cancel()
 	select {
 	case <-ready:
 	case <-f.done:
-		return nil, fmt.Errorf("port-forward for %s exited before binding %s", service, strings.Join(mappings, ","))
+		return nil, fmt.Errorf("port-forward for %s exited before binding %s: %w", service, strings.Join(mappings, ","), tail.reason(ctx, 25*time.Second, exitErr))
 	case <-ctx.Done():
 		f.close()
-		return nil, fmt.Errorf("port-forward for %s did not become ready", service)
+		return nil, fmt.Errorf("port-forward for %s did not become ready: %w", service, tail.reason(ctx, 25*time.Second, exitErr))
 	}
 	// A multi-word wrapper may have bound inside a VM. Confirm the driver can reach it.
 	for _, mapping := range mappings {

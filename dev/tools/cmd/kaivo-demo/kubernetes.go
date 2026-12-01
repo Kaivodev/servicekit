@@ -128,17 +128,28 @@ func (k *kubeEnvironment) bin(ctx context.Context, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, k.command[0], append(slices.Clone(k.command[1:]), args...)...)
 }
 func (k *kubeEnvironment) invoke(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	return k.invokeWithin(ctx, 30*time.Second, stdin, args...)
+}
+func (k *kubeEnvironment) invokeWithin(ctx context.Context, limit time.Duration, stdin []byte, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, limit, commandTimedOut)
 	defer cancel()
 	c := k.bin(ctx, args...)
 	c.Stdin = bytes.NewReader(stdin)
-	c.Stderr = io.Discard
-	return c.Output()
+	var tail stderrTail
+	c.Stderr = &tail
+	c.WaitDelay = 2 * time.Second
+	out, err := c.Output()
+	if err != nil {
+		return nil, tail.reason(ctx, limit, err)
+	}
+	return out, nil
 }
 func (k *kubeEnvironment) kubectl(stdin []byte, ns, verb string, args ...string) []byte {
 	out, err := k.invoke(k.ctx, stdin, append([]string{"-n", ns, verb}, args...)...)
 	// Tool output and arguments can contain credentials or complete manifests.
-	require(err == nil, "kubectl "+verb+" failed in "+ns)
+	if err != nil {
+		stop("kubectl %s failed in %s: %v", verb, ns, err)
+	}
 	return out
 }
 func (k *kubeEnvironment) data(ns, kind, name string) map[string]string {
@@ -153,7 +164,7 @@ func (k *kubeEnvironment) getData(ctx context.Context, ns, kind, name string) (m
 	var v struct{ Data map[string]string }
 	out, err := k.invoke(ctx, nil, "-n", ns, "get", kind, name, "-o", "json")
 	if err != nil {
-		return nil, fmt.Errorf("%w in %s", errKubectlGet, ns)
+		return nil, fmt.Errorf("%w in %s: %v", errKubectlGet, ns, err)
 	}
 	if json.Unmarshal(out, &v) != nil || v.Data == nil {
 		return nil, errors.New("invalid " + kind + " " + name)

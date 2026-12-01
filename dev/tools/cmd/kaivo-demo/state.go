@@ -116,6 +116,8 @@ type driver struct {
 	ctx context.Context
 	demoEnvironment
 	root, repo, dir, scope string
+	rerunTag               string
+	marketRefreshed        time.Time
 	selection              string
 	validity               time.Duration
 	origins                portalOrigins
@@ -180,8 +182,15 @@ func (d *driver) evidence(k string, v any) {
 		d.active.Evidence[k] = v
 	}
 }
+func (d *driver) reportPath() string {
+	name := d.history.Scenario
+	if d.rerunTag != "" {
+		name += "." + d.rerunTag
+	}
+	return filepath.Join(d.dir, "reports", name)
+}
 func (d *driver) report() {
-	out := filepath.Join(d.dir, "reports", d.history.Scenario)
+	out := d.reportPath()
 	reportJSON := func(v any) []byte {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
@@ -292,7 +301,14 @@ func command(dir string, env []string, bin string, args ...string) []byte {
 	}
 	return b
 }
+func (d *driver) refreshStaleMarket() {
+	// Allow for minute-rounded quotes and the request reaching payment.
+	if !d.marketRefreshed.IsZero() && time.Since(d.marketRefreshed) >= 9*time.Minute {
+		d.refreshMarket()
+	}
+}
 func (d *driver) refreshMarket() {
+	d.marketRefreshed = time.Now()
 	if d.native() {
 		d.trace("stack.py refresh-market")
 	} else {
@@ -379,7 +395,7 @@ func (d *driver) loadState() {
 
 func (d *driver) loadReport() {
 	scope := d.history.Scenario
-	previous, e := os.ReadFile(filepath.Join(d.dir, "reports", scope+".json"))
+	previous, e := os.ReadFile(d.reportPath() + ".json")
 	if e == nil {
 		var saved report
 		decode(previous, &saved)

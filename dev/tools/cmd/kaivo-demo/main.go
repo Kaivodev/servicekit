@@ -6,9 +6,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sync"
 	"syscall"
+	"time"
 )
 
 func execute(args []string) error { return executeContext(context.Background(), args) }
@@ -34,13 +36,22 @@ func executeContext(ctx context.Context, args []string) (err error) {
 			return nil
 		}
 	}
-	var output string
-	if len(args) >= 5 && (args[2] == "setup" || args[2] == "run" || args[2] == "smoke") && args[len(args)-2] == "-o" {
-		output = args[len(args)-1]
-		require(output != "", "-o requires a report filename")
+	const usage = "usage: kaivo-demo STATE SERVICEKIT serve|setup [phase] [-o FILE]|run SCENARIO [--rerun TAG] [-o FILE]|smoke [--new] [-o FILE]|invite platform EMAIL ROLE...|invite seller EMAIL\nNative ledger scenarios: ledger-read-only-exit, ledger-carryover, ledger-adjustment, ledger-approvals-inbox"
+	var output, tag string
+	for len(args) >= 5 {
+		option, value := args[len(args)-2], args[len(args)-1]
+		if option == "-o" && (args[2] == "setup" || args[2] == "run" || args[2] == "smoke") {
+			require(output == "" && value != "", "-o requires one report filename")
+			output = value
+		} else if option == "--rerun" && args[2] == "run" {
+			require(tag == "" && value != "", "--rerun requires one tag")
+			tag = value
+		} else {
+			break
+		}
 		args = args[:len(args)-2]
 	}
-	require(len(args) >= 3 && (len(args) <= 4 || args[2] == "invite"), "usage: kaivo-demo STATE SERVICEKIT serve|setup [phase] [-o FILE]|run SCENARIO [-o FILE]|smoke [--new] [-o FILE]|invite platform EMAIL ROLE...|invite seller EMAIL\nNative ledger scenarios: ledger-read-only-exit, ledger-carryover, ledger-adjustment, ledger-approvals-inbox")
+	require(len(args) >= 3 && (len(args) <= 4 || args[2] == "invite"), usage)
 	root, e := filepath.Abs(args[0])
 	check(e)
 	repo, e := filepath.Abs(args[1])
@@ -75,6 +86,7 @@ func executeContext(ctx context.Context, args []string) (err error) {
 			d.ctx = ctx
 			k := newKubeEnvironment(ctx, dir, d.traceForward)
 			d.demoEnvironment = k
+			d.riskHold() // Check any explicit setting against this setup.
 			defer k.closeForwards()
 			d.kubeInvite(k, invitation, reissue)
 			return nil
@@ -131,6 +143,9 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	d := driverAt(root, repo, scope, dir)
 	d.ctx = ctx
 	d.output = output
+	if tag != "" {
+		d.repeat(tag)
+	}
 	var kube *kubeEnvironment
 	if mode == "k8s" {
 		kube = newKubeEnvironment(ctx, dir, d.traceForward)
@@ -168,7 +183,6 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	switch action {
 	case "smoke":
 		d.smoke(target == "--new")
-		scope = d.history.Scenario
 	case "invite":
 		loadOrigins()
 		fmt.Println(d.exportInvitation(invitation, d.invitationMailID))
@@ -247,10 +261,42 @@ func executeContext(ctx context.Context, args []string) (err error) {
 		stop("unknown command")
 	}
 	if output == "" {
-		output = filepath.Join(d.dir, "reports", scope+".md")
+		output = d.reportPath() + ".md"
 	}
 	fmt.Println(output)
 	return nil
+}
+
+var rerunTagPattern = regexp.MustCompile(`^[a-z0-9]{1,8}$`)
+
+func repeatable(s string) bool {
+	switch s {
+	case "main", "cancel", "refund-before-release", "refund-after-release", "dispute",
+		"dispute-refund-before-release", "dispute-refund-after-release", disputePaidRelease, disputePaidRefund,
+		"manual-refund", "manual-refund-failure", "late-payment":
+		return true
+	}
+	return false
+}
+
+func (d *driver) repeat(tag string) {
+	require(rerunTagPattern.MatchString(tag), "--rerun tag must contain 1 to 8 lowercase ASCII letters or digits")
+	require(repeatable(d.history.Scenario), "--rerun is unavailable for "+d.history.Scenario)
+	if d.output != "" {
+		output, err := filepath.Abs(d.output)
+		check(err)
+		dest, _ := os.Stat(output)
+		for _, ext := range []string{".json", ".md"} {
+			base, err := filepath.Abs(d.reportPath() + ext)
+			check(err)
+			existing, _ := os.Stat(base)
+			require(output != base && !(existing != nil && dest != nil && os.SameFile(existing, dest)), "-o must preserve the original scenario report")
+		}
+	}
+	d.scope += "/" + tag
+	d.rerunTag = tag
+	d.history = report{Scenario: d.history.Scenario, RefundFlow: d.history.RefundFlow, Logs: filepath.Join(d.root, "logs"), Started: time.Now().UTC().Format(time.RFC3339)}
+	d.loadReport()
 }
 
 func localCapability(name string) bool {

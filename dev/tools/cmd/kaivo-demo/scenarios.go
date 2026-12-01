@@ -251,6 +251,7 @@ func (d *driver) trade(name, proto string) tradeRun {
 	k := d.scope + "/" + name
 	t.baseline()
 	t.step("下单与冻结", func() {
+		d.refreshStaleMarket()
 		v := d.createParams(t.number, amount)
 		var link, replyTradeNo string
 		if d.history.Scenario == cashierSubmit || d.history.Scenario == domainPoolScenario {
@@ -593,7 +594,8 @@ func (d *driver) cancel(late bool) {
 		if !paidAfterFirst(rows) {
 			check(timing.checkDeadline(time.Now()))
 			d.cashier(t.link, true)
-			d.waitFor("independent paid observation after late payment", timing.observationTimeout(), func() bool {
+			limit := d.releaseWaitLimit(d.ledgerTrade(t.order), time.Now(), timing.observationTimeout())
+			d.waitFor("independent paid observation after late payment", limit, func() bool {
 				rows = t.observations()
 				return paidAfterFirst(rows)
 			})
@@ -686,6 +688,9 @@ func (d *driver) dispute() {
 }
 
 var scenarios = map[string]func(*driver){
+	approvalVisibility:          (*driver).checkChannelApproval,
+	channelConfigKeys:           (*driver).checkChannelApproval,
+	gatewayExecutions:           (*driver).gatewayExecutionCounts,
 	riskExtensionPlatform:       recoveryScenario((*driver).runRiskExtensionPlatform),
 	riskExtensionSellerRejected: recoveryScenario((*driver).runRiskExtensionSellerRejected),
 	riskExtensionSuperseded:     recoveryScenario((*driver).runRiskExtensionSuperseded),
@@ -777,6 +782,12 @@ func (d *driver) run(s string) {
 		return
 	}
 
+	switch s {
+	case approvalVisibility, channelConfigKeys, gatewayExecutions:
+		scenarios[s](d)
+		d.put("finished/"+d.scope, true)
+		return
+	}
 	if !isMultiBot(s) && !isLedgerScenario(s) {
 		d.selectRoleBots()
 	}

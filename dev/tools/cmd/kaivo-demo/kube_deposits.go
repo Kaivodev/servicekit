@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +22,7 @@ type kubeConfigMap struct {
 // Patch only the requested keys. A version conflict (or a lost response) must
 // re-read the entire reviews array / first published dataset before retrying.
 func (k *kubeEnvironment) updateConfigMap(ns, name string, update func(map[string]string) map[string]string) map[string]string {
+	var err error
 	for range 4 {
 		out := k.kubectl(nil, ns, "get", "configmap", name, "--ignore-not-found", "-o", "json")
 		var cm kubeConfigMap
@@ -35,7 +35,6 @@ func (k *kubeEnvironment) updateConfigMap(ns, name string, update func(map[strin
 		if changes == nil {
 			return cm.Data
 		}
-		var err error
 		if exists {
 			patch := object{"metadata": object{"resourceVersion": cm.Metadata.ResourceVersion}, "data": changes}
 			_, err = k.invoke(k.ctx, encoded(patch), "-n", ns, "patch", "configmap", name, "--type=merge", "--patch-file=/dev/stdin")
@@ -51,7 +50,7 @@ func (k *kubeEnvironment) updateConfigMap(ns, name string, update func(map[strin
 			return changes
 		}
 	}
-	stop("could not update ConfigMap %s/%s", ns, name)
+	stop("could not update ConfigMap %s/%s: %v", ns, name, err)
 	return nil
 }
 
@@ -120,9 +119,9 @@ func (k *kubeEnvironment) prepareDeposits(repo, seller string) {
 		deployment := "deployment/" + service
 		k.kubectl(nil, ns, "rollout", "restart", deployment)
 		// Allow the rollout to outlive the ordinary 30-second kubectl request limit.
-		ctx, cancel := context.WithTimeout(k.ctx, 190*time.Second)
-		err := k.bin(ctx, "-n", ns, "rollout", "status", deployment, "--timeout=180s").Run()
-		cancel()
-		require(err == nil, "rollout did not become ready: "+ns+"/"+service)
+		_, err := k.invokeWithin(k.ctx, 190*time.Second, nil, "-n", ns, "rollout", "status", deployment, "--timeout=180s")
+		if err != nil {
+			stop("rollout did not become ready: %s/%s: %v", ns, service, err)
+		}
 	}
 }

@@ -48,7 +48,9 @@ func (k *kubeEnvironment) readPoolFile(file string) []byte {
 		// The keeper's volume projects each key under its own filename.
 		raw, err := k.invoke(k.ctx, nil, "-n", ns, "get", "configmap", "domain-pool", "-o", "json")
 		source := "ConfigMap " + ns + "/domain-pool"
-		require(err == nil, "cannot read "+file+" from "+source)
+		if err != nil {
+			stop("cannot read %s from %s: %v", file, source, err)
+		}
 		var cm struct{ Data map[string]string }
 		require(decodeJSON(raw, &cm) == nil, "invalid "+source+" for "+file)
 		value := cm.Data[path.Base(file)]
@@ -57,7 +59,9 @@ func (k *kubeEnvironment) readPoolFile(file string) []byte {
 	}
 	// A file elsewhere in the backend container can have the same basename.
 	raw, err := k.invoke(k.ctx, nil, "-n", ns, "exec", "deployment/backend", "-c", "backend", "--", "cat", "--", file)
-	require(err == nil, "cannot read domain pool file "+file+" in backend")
+	if err != nil {
+		stop("cannot read domain pool file %s in backend: %v", file, err)
+	}
 	return raw
 }
 

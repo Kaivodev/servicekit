@@ -45,8 +45,8 @@ func TestKubeDepositDatasetAndOwners(t *testing.T) {
 		t.Fatal("lost original dataset")
 	}
 	t.Setenv("FAIL_ROLLOUT", "deployment/devchain")
-	if failureText(func() { k.prepareDeposits(repo, seller) }) == "" {
-		t.Fatal("ignored failed rollout")
+	if msg := failureText(func() { k.prepareDeposits(repo, seller) }); !strings.Contains(msg, "rollout did not become ready") || !strings.HasSuffix(msg, "exit code 1") {
+		t.Fatal("missing rollout failure reason", msg)
 	}
 	for _, tc := range []struct {
 		svc, db, label, secret string

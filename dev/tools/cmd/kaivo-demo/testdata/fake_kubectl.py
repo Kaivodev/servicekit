@@ -31,6 +31,7 @@ if verb == "rollout":
 elif verb == "port-forward":
     assert args[:2] == ["--address", "127.0.0.1"]
     if args[2] == os.getenv("FAIL_FORWARD"):
+        print('bind "private-bind-sentinel" failed', file=sys.stderr)
         (root / "failed-forward").touch()
         sys.exit(1)
     listeners = []
