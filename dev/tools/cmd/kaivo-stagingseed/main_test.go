@@ -598,8 +598,8 @@ func TestNamespaceOverrides(t *testing.T) {
 func setBetaProfile(t *testing.T) {
 	t.Helper()
 	t.Setenv("KAIVO_STAGING_PROFILE", "beta")
-	t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://sim.beta.012100.xyz")
-	t.Setenv("KAIVO_STAGING_NOTIFIER_HOSTS", "merchant.beta.012100.xyz,notify.beta.012100.xyz")
+	t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://sim.beta.kaivoo.ai")
+	t.Setenv("KAIVO_STAGING_NOTIFIER_HOSTS", "merchant.beta.kaivoo.ai,notify.beta.kaivoo.ai")
 	t.Setenv("KAIVO_STAGING_NOTIFIER_PROXY", "http://egress.beta-business.svc:3128")
 }
 
@@ -650,7 +650,7 @@ func TestBetaBootstrapAndProfileReplay(t *testing.T) {
 		t.Fatal("obsolete derived bot API field retained")
 	}
 	t.Run("changed beta origin", func(t *testing.T) {
-		t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://other.beta.012100.xyz")
+		t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://other.beta.kaivoo.ai")
 		refuseSimulator(t, beta, simPrivate, "config.json")
 	})
 	for _, k := range []string{"KAIVO_STAGING_SIM_ORIGIN", "KAIVO_STAGING_NOTIFIER_HOSTS", "KAIVO_STAGING_NOTIFIER_PROXY"} {
@@ -690,7 +690,7 @@ func TestBootstrapProfileValidation(t *testing.T) {
 	}
 	setBetaProfile(t)
 	t.Setenv("KAIVO_STAGING_NOTIFIER_PROXY", "http://egress.beta.svc.cluster.local:3128")
-	t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://sim.beta.012100.xyz:8443")
+	t.Setenv("KAIVO_STAGING_SIM_ORIGIN", "https://sim.beta.kaivoo.ai:8443")
 	if _, err := bootstrapProfile(); err != nil {
 		t.Fatal(err)
 	}

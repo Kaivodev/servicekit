@@ -185,8 +185,8 @@ func TestKubeOriginsAndCallbackSources(t *testing.T) {
 	if got := strings.Join(k.callbackCIDRs(), ","); got != "10.1.0.1/32,10.1.0.2/32" {
 		t.Fatal("default Pod callback addresses", got)
 	}
-	const public = "https://sim.beta.012100.xyz"
-	const notify = "https://notify.beta.012100.xyz:8443"
+	const public = "https://sim.beta.kaivoo.ai"
+	const notify = "https://notify.beta.kaivoo.ai:8443"
 	const cidrs = "10.2.0.0/16,fd00::/64"
 	t.Setenv(upstreamOriginKey, public)
 	t.Run("public upstream with default cashier", func(t *testing.T) {

@@ -339,11 +339,11 @@ func TestKubeCashier(t *testing.T) {
 func TestKubeFixtureCredentialHandoff(t *testing.T) {
 	k := fakeKube(t)
 	t.Setenv("DEMO_TEST_VALUE", "bot-secret-sentinel")
-	k.configs["backend"] = map[string]string{"AIPAY_TOTP_ENROLLMENT_ORIGIN": "https://merchant.beta.012100.xyz"}
+	k.configs["backend"] = map[string]string{"AIPAY_TOTP_ENROLLMENT_ORIGIN": "https://merchant.beta.kaivoo.ai"}
 	check(atomic(filepath.Join(k.dir, "merchant-key.json"), encoded(object{"PID": "123", "Key": "merchant-secret-sentinel"})))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var cfg fixtureConfig
-		if r.URL.Path != "/config" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer bot-secret-sentinel" || json.NewDecoder(r.Body).Decode(&cfg) != nil || cfg.Webhook != "https://merchant.beta.012100.xyz/telegram/webhook" || cfg.Token != "" || !bytes.Contains(cfg.V1, []byte("merchant-secret-sentinel")) {
+		if r.URL.Path != "/config" || r.Method != "POST" || r.Header.Get("Authorization") != "Bearer bot-secret-sentinel" || json.NewDecoder(r.Body).Decode(&cfg) != nil || cfg.Webhook != "https://merchant.beta.kaivoo.ai/telegram/webhook" || cfg.Token != "" || !bytes.Contains(cfg.V1, []byte("merchant-secret-sentinel")) {
 			t.Error("invalid fixture handoff")
 		}
 		w.WriteHeader(http.StatusNoContent)

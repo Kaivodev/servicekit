@@ -205,8 +205,8 @@ Driver origins accept canonical `scheme://host[:port]` with no default port, cre
 ```sh
 export KAIVO_STAGING_PROFILE=beta
 export KAIVO_STAGING_NOTIFIER_PROXY=http://notifier-egress.kaivo-beta-business.svc:3128
-export KAIVO_STAGING_NOTIFIER_HOSTS=sim.beta.012100.xyz
-export KAIVO_STAGING_SIM_ORIGIN=https://sim.beta.012100.xyz
+export KAIVO_STAGING_NOTIFIER_HOSTS=sim.beta.kaivoo.ai
+export KAIVO_STAGING_SIM_ORIGIN=https://sim.beta.kaivoo.ai
 export KAIVO_STAGING_BOT_API_BASE_URL=fixture
 
 export AIPAY_DEMO_TARGET=k8s
@@ -215,12 +215,12 @@ export AIPAY_DEMO_NS_LEDGER=kaivo-beta-ledger AIPAY_DEMO_NS_RECONCILIATION=kaivo
 export AIPAY_DEMO_CHANNELS=sim_form_md5 AIPAY_DEMO_REGISTRATION_VALIDITY=2160h
 export AIPAY_DEMO_UPSTREAM_ORIGIN="$KAIVO_STAGING_SIM_ORIGIN"
 export AIPAY_DEMO_CASHIER_ORIGIN="$KAIVO_STAGING_SIM_ORIGIN"
-export AIPAY_DEMO_NOTIFY_ORIGIN=https://sim.beta.012100.xyz
+export AIPAY_DEMO_NOTIFY_ORIGIN=https://sim.beta.kaivoo.ai
 export AIPAY_DEMO_CALLBACK_CIDRS=203.0.113.10/32
 export AIPAY_DEMO_BACKEND_APPROVERS=true
 ```
 
-Register the nodes' public addresses as seen by the edge in `AIPAY_DEMO_CALLBACK_CIDRS`. Re-register the addresses when a node is replaced. Queries keep orders moving in the meantime. On `sim.beta.012100.xyz`, the edge must route only the exact path `/notify` to the fixture. When backend omits the Telegram webhook URL, the driver configures the mock webhook at `<merchant origin>/telegram/webhook`. Beta seeds only `md5-demo` and omits `reconciliation-handoff/epay.json`. Both fixture bot credentials are retained. Rebootstrap checks the existing simulator origin and account set before emitting manifests. After setup, unset `KAIVO_STAGING_BOT_API_BASE_URL` and rebootstrap with the same apply field manager to remove its previously owned key.
+Register the nodes' public addresses as seen by the edge in `AIPAY_DEMO_CALLBACK_CIDRS`. Re-register the addresses when a node is replaced. Queries keep orders moving in the meantime. On `sim.beta.kaivoo.ai`, the edge must route only the exact path `/notify` to the fixture. When backend omits the Telegram webhook URL, the driver configures the mock webhook at `<merchant origin>/telegram/webhook`. Beta seeds only `md5-demo` and omits `reconciliation-handoff/epay.json`. Both fixture bot credentials are retained. Rebootstrap checks the existing simulator origin and account set before emitting manifests. After setup, unset `KAIVO_STAGING_BOT_API_BASE_URL` and rebootstrap with the same apply field manager to remove its previously owned key.
 
 The driver pins both settings in private state. Later invocations inherit them, and conflicting overrides stop before provisioning. Older state implies both channels and an existing `registry-start` implies 168 hours. Keep simulated EPay out of environments that will add a real EPay channel. Two accounts with one channel code stop all callbacks for that code. Channel configurations are append-only, so removing a mistakenly created account requires rebuilding the database.
 

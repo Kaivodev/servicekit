@@ -106,7 +106,7 @@ func TestKubeFixtureProxy(t *testing.T) {
 func TestServeKubeFixtures(t *testing.T) {
 	t.Run("merchant only", func(t *testing.T) { exerciseKubeFixtures(t, false) })
 	t.Run("both bots and a public notify origin", func(t *testing.T) {
-		t.Setenv(notifyOriginKey, "https://notify.beta.012100.xyz")
+		t.Setenv(notifyOriginKey, "https://notify.beta.kaivoo.ai")
 		exerciseKubeFixtures(t, true)
 	})
 }
@@ -234,7 +234,7 @@ func exerciseKubeFixtures(t *testing.T, upstream bool) {
 	for _, tc := range []struct {
 		host     string
 		accepted bool
-	}{{"notify.beta.012100.xyz", upstream}, {"other.beta.012100.xyz", false}, {"notify.beta.012100.xyz:443", false}} {
+	}{{"notify.beta.kaivoo.ai", upstream}, {"other.beta.kaivoo.ai", false}, {"notify.beta.kaivoo.ai:443", false}} {
 		req, err := http.NewRequest("POST", "http://"+listeners["0.0.0.0:8082"].Addr().String()+"/notify", nil)
 		if err != nil {
 			t.Fatal(err)
