@@ -78,11 +78,25 @@ func (d *driver) gatewayRevision(ref string, required bool) string {
 	if ref == "" {
 		ref = "HEAD"
 	}
-	return strings.TrimSpace(string(command(repo, os.Environ(), "git", "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")))
+	return strings.TrimSpace(string(runPluginCommand(repo, os.Environ(), "git", "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")))
 }
 
-func (d *driver) checkGatewayPackage(code string, manifest, wasm []byte, head string) (string, []byte) {
-	if !d.native() {
+type gatewayPackageInfo struct {
+	abi      int64
+	commit   string
+	digest   []byte
+	manifest object
+}
+
+func (d *driver) checkGatewayPackage(code, pkg string, manifest, wasm []byte, head string, expectedABI int64, toolsFor func(string) gatewayTools) gatewayPackageInfo {
+	p := gatewayPackage(code, manifest, wasm, "")
+	require(expectedABI == 0 || p.abi == expectedABI, fmt.Sprintf("%s manifest ABI v%d differs from selected ABI v%d", code, p.abi, expectedABI))
+	if p.abi == 4 {
+		tool := toolsFor(p.commit)
+		p.digest = d.inspectV4Package(code, pkg, p.manifest, tool)
+	} else if head != "" && p.commit != head {
+		stop("source_commit differs from upstream-gateway revision: %s", code)
+	} else if !d.native() {
 		var m struct {
 			Version string
 			Domains []string
@@ -97,38 +111,47 @@ func (d *driver) checkGatewayPackage(code string, manifest, wasm []byte, head st
 		check(err)
 		require(slices.Contains(m.Domains, sim.Hostname()), fmt.Sprintf("%s manifest domains must include %s", code, sim.Hostname()))
 	}
-	return gatewayPackage(code, manifest, wasm, head)
+	return p
 }
 
 // Read the exact bytes written by Rust pluginctl. Go's JSON escaping rules differ.
-func gatewayPackage(code string, manifest, wasm []byte, expectedCommit string) (string, []byte) {
-	var manifestObject object
-	decode(manifest, &manifestObject)
+func gatewayPackage(code string, manifest, wasm []byte, expectedCommit string) gatewayPackageInfo {
+	var m object
+	decode(manifest, &m)
+	abi := num(m, "abi_version")
+	require(abi == 3 || abi == 4, "unsupported plugin ABI (expected v3 or v4): "+code)
 	var canonical bytes.Buffer
-	writeGatewayJSON(&canonical, manifestObject)
-	require(bytes.Equal(canonical.Bytes(), manifest), "manifest.json must contain canonical v3 bytes: "+code)
-	if code == epayChannel || code == epayChannel+"_verify" {
-		config, _ := manifestObject["config"].(object)
-		field, _ := config["unpaid_timeout_seconds"].(object)
-		require(field["type"] == "string" && field["required"] == true, code+" manifest must declare required string unpaid_timeout_seconds")
-		minimum := "0.3.0"
-		if pluginWorld(code) == "verification" {
-			minimum = "0.2.0"
-		}
-		v, _ := manifestObject["version"].(string)
-		require(versionAtLeast(v, minimum), fmt.Sprintf("%s requires version %s or newer (manifest version %q)", code, minimum, v))
+	writeGatewayJSON(&canonical, m)
+	require(bytes.Equal(canonical.Bytes(), manifest), fmt.Sprintf("manifest.json must contain canonical v%d bytes: %s", abi, code))
+	require(str(m, "type") == pluginWorld(code), "wrong plugin world: "+code)
+	require(str(m, "code") == code, "wrong plugin code: "+code)
+	if abi == 4 {
+		require(m["abi_rc"] == json.Number("1"), code+" requires abi_rc 1")
 	}
-	require(str(manifestObject, "type") == pluginWorld(code), "wrong plugin world: "+code)
-	require(str(manifestObject, "code") == code && num(manifestObject, "abi_version") == 3, "wrong plugin code or ABI (expected v3): "+code)
-	commit := str(obj(manifestObject["build"]), "source_commit")
+	if code == epayChannel || code == epayChannel+"_verify" {
+		timeoutDeclaration(m, abi)
+		if abi == 3 {
+			minimum := "0.3.0"
+			if pluginWorld(code) == "verification" {
+				minimum = "0.2.0"
+			}
+			v, _ := m["version"].(string)
+			require(versionAtLeast(v, minimum), fmt.Sprintf("%s requires version %s or newer (manifest version %q)", code, minimum, v))
+		}
+	}
+	commit := str(obj(m["build"]), "source_commit")
 	_, err := hex.DecodeString(commit)
 	require((len(commit) == 40 || len(commit) == 64) && err == nil, "invalid source_commit for "+code)
-	require(expectedCommit == "" || commit == expectedCommit, "source_commit differs from upstream-gateway HEAD: "+code)
+	require(expectedCommit == "" || commit == expectedCommit, "source_commit differs from upstream-gateway revision: "+code)
 	require(len(wasm) > 0, "empty plugin.wasm: "+code)
-	h := sha256.New()
-	h.Write(manifest)
-	h.Write(wasm)
-	return commit, h.Sum(nil)
+	p := gatewayPackageInfo{abi: abi, commit: commit, manifest: m}
+	if abi == 3 {
+		h := sha256.New()
+		h.Write(manifest)
+		h.Write(wasm)
+		p.digest = h.Sum(nil)
+	}
+	return p
 }
 
 // Only public build tools use this runner. Preserve their toolchain diagnostics.
@@ -158,77 +181,169 @@ func packageKey(code, ref string) string {
 	return ref + "/" + code
 }
 
-func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
-	head := d.gatewayRevision(ref, prebuilt == "")
-	source := filepath.Join(d.dir, "upstream-gateway-"+head)
-	if ref != "" {
-		source = filepath.Join(d.dir, "gateway-revisions", head)
+const pluginABIEnv = "KAIVO_DEMO_PLUGIN_ABI"
+
+func requestedPluginABI(ref string) int64 {
+	setting := os.Getenv(pluginABIEnv)
+	require(setting == "" || setting == "3" || setting == "4", pluginABIEnv+" must be empty, 3 or 4")
+	if ref != "" || setting == "3" {
+		return 3
 	}
-	packages := prebuilt
-	var env []string
-	var ctl string
-	if prebuilt == "" {
-		if _, err := os.Stat(source); os.IsNotExist(err) {
-			check(os.MkdirAll(filepath.Dir(source), 0700))
-			clone, err := os.MkdirTemp(filepath.Dir(source), ".gateway-source-")
+	if setting == "4" {
+		return 4
+	}
+	return 0
+}
+
+func v4PluginDir(code string) string {
+	family := strings.TrimSuffix(code, "_verify")
+	role := "trade"
+	if family != code {
+		role = "verify"
+	}
+	return filepath.Join("plugins", strings.ReplaceAll(family, "_", "-"), role)
+}
+
+type pluginLayout struct {
+	abi    int64
+	dir    string
+	exists bool
+}
+
+func gatewayLayouts(source, code string) []pluginLayout {
+	layouts := []pluginLayout{{abi: 3, dir: filepath.Join("guest", "plugins", code)}, {abi: 4, dir: v4PluginDir(code)}}
+	for i, layout := range layouts {
+		info, err := os.Stat(filepath.Join(source, layout.dir, "manifest.json"))
+		if !os.IsNotExist(err) {
 			check(err)
-			defer os.RemoveAll(clone)
-			pluginCommand(d.dir, os.Environ(), "git", "clone", "--no-local", "--no-checkout", "--", d.gatewayRepo(), clone)
-			pluginCommand(clone, os.Environ(), "git", "checkout", "--detach", head)
-			check(os.Rename(clone, source))
+			layouts[i].exists = info.Mode().IsRegular()
 		}
-		got := command(source, os.Environ(), "git", "rev-parse", "HEAD")
-		require(strings.TrimSpace(string(got)) == head, "cloned upstream-gateway HEAD changed; rerun packages")
-		require(len(command(source, os.Environ(), "git", "status", "--porcelain", "--untracked-files=all")) == 0, "demo upstream-gateway clone has uncommitted changes")
-		target := os.Getenv("CARGO_TARGET_DIR")
-		if ref != "" {
-			target = filepath.Join(source, "target")
-		}
-		if !filepath.IsAbs(target) {
-			if target == "" {
-				target = "target"
+	}
+	return layouts
+}
+
+func selectPluginLayout(source, code string, abi int64) pluginLayout {
+	var missing []string
+	for _, layout := range gatewayLayouts(source, code) {
+		if abi == 0 || layout.abi == abi {
+			if layout.exists {
+				return layout
 			}
-			target = filepath.Join(source, target)
+			missing = append(missing, filepath.Join(layout.dir, "manifest.json"))
 		}
-		env = append(os.Environ(), "CARGO_TARGET_DIR="+target)
-		pluginCommand(source, env, "cargo", "build", "--release", "--locked", "-p", "pluginctl")
-		ctl = filepath.Join(target, "release", "pluginctl")
-		packages = filepath.Join(source, "dist", "packages")
+	}
+	stop("%s: missing gateway plugin manifest in checkout %s (expected %s)", code, source, strings.Join(missing, " or "))
+	return pluginLayout{}
+}
+
+// Packages staged by older drivers were always v3.
+func (d *driver) recordedPluginABI(key string) int64 {
+	var abi int64
+	if !d.read("abi/"+key, &abi) {
+		return 3
+	}
+	require(abi == 3 || abi == 4, "invalid recorded plugin ABI: "+key)
+	return abi
+}
+
+func partnerCode(code string) string {
+	if partner, ok := strings.CutSuffix(code, "_verify"); ok {
+		return partner
+	}
+	return code + "_verify"
+}
+
+func requireMatchingPartner(code string, abi, partnerABI int64) {
+	require(abi == partnerABI, fmt.Sprintf("%s (ABI v%d) and %s (ABI v%d) must use the same ABI", code, abi, partnerCode(code), partnerABI))
+}
+
+func (d *driver) checkRecordedPartner(code, ref string, abi int64) {
+	partner := packageKey(partnerCode(code), ref)
+	if d.data["package/"+partner] != nil {
+		requireMatchingPartner(code, abi, d.recordedPluginABI(partner))
+	}
+}
+
+func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
+	requested := requestedPluginABI(ref)
+	require(ref == "" || prebuilt == "" || os.Getenv(pluginABIEnv) != "4", "historical prebuilt packages require ABI v3")
+	head := d.gatewayRevision(ref, prebuilt == "")
+	toolsFor := d.gatewayToolsFor("")
+	var tool gatewayTools
+	packages := prebuilt
+	layouts := map[string]pluginLayout{}
+	if prebuilt == "" {
+		source := d.gatewayCheckout(head, ref)
+		for _, code := range codes {
+			layouts[code] = selectPluginLayout(source, code, requested)
+		}
+		tool = buildPluginctl(source, ref)
+		toolsFor = func(commit string) gatewayTools {
+			require(commit == head, "source_commit differs from upstream-gateway build revision")
+			return tool
+		}
 	} else {
 		var err error
 		packages, err = filepath.Abs(prebuilt)
 		check(err)
 	}
+	type stagedPackage struct {
+		path, hash string
+		abi        int64
+	}
+	staged := map[string]stagedPackage{}
 	for _, code := range codes {
-		key := packageKey(code, ref)
 		step := "Rust 插件 " + code
 		if ref != "" {
 			step = "Build " + code + " from " + ref
 		}
 		d.liveStep(step, func() {
 			pkg := filepath.Join(packages, code)
+			expectedABI := requested
 			var receipt []byte
 			if prebuilt == "" {
-				build := filepath.Join(source, "dist", "build", code)
-				pluginCommand(source, env, ctl, "build", "--plugin", "guest/plugins/"+code, "--out", build)
-				receipt = pluginCommand(source, env, ctl, "package", "--dir", build, "--out", pkg)
-				pluginCommand(source, env, ctl, "replay", "--dir", pkg, "--out", filepath.Join(source, "dist", code+"-replay.json"))
+				layout := layouts[code]
+				expectedABI = layout.abi
+				dist := filepath.Join(tool.source, "dist")
+				if layout.abi == 4 {
+					dist = filepath.Join(dist, "v4")
+				}
+				pkg = filepath.Join(dist, "packages", code)
+				build := filepath.Join(dist, "build", code)
+				tool.run("build", "--plugin", layout.dir, "--out", build)
+				receipt = tool.run("package", "--dir", build, "--out", pkg)
+				tool.run("replay", "--dir", pkg, "--out", filepath.Join(dist, code+"-replay.json"))
 			}
-			commit, digest := d.checkGatewayPackage(code, file(filepath.Join(pkg, "manifest.json")), file(filepath.Join(pkg, "plugin.wasm")), head)
+			p := d.checkGatewayPackage(code, pkg, file(filepath.Join(pkg, "manifest.json")), file(filepath.Join(pkg, "plugin.wasm")), head, expectedABI, toolsFor)
 			fixtures, err := os.ReadDir(filepath.Join(pkg, "fixtures"))
 			check(err)
 			require(len(fixtures) > 0, "missing gateway package fixtures: "+code)
-			hash := hex.EncodeToString(digest)
+			hash := hex.EncodeToString(p.digest)
 			if prebuilt == "" {
-				require(bytes.Contains(receipt, []byte("package_sha256 "+hash+"\n")), "local digest differs from pluginctl package output")
+				require(slices.Contains(strings.Split(string(receipt), "\n"), "package_sha256 "+hash), "package digest differs from pluginctl package output")
 			}
-			fmt.Printf("%s source_commit %s package_sha256 %s\n", code, commit, hash)
-			d.evidence("commit", commit)
+			fmt.Printf("%s source_commit %s package_sha256 %s\n", code, p.commit, hash)
+			d.evidence("commit", p.commit)
+			d.evidence("abi", p.abi)
 			d.evidence("package_sha256", hash)
-			d.put("hash/"+key, hash)
-			d.put("package/"+key, pkg)
+			// A full pair can switch together. A one-sided rebuild must
+			// agree with the partner staged for the same revision.
+			partner := partnerCode(code)
+			if other, ok := staged[partner]; ok {
+				requireMatchingPartner(code, p.abi, other.abi)
+			} else if !slices.Contains(codes, partner) {
+				d.checkRecordedPartner(code, ref, p.abi)
+			}
+			staged[code] = stagedPackage{path: pkg, hash: hash, abi: p.abi}
 		})
 	}
+	for code, p := range staged {
+		key := packageKey(code, ref)
+		d.data["package/"+key] = encoded(p.path)
+		d.data["hash/"+key] = encoded(p.hash)
+		d.data["abi/"+key] = encoded(p.abi)
+	}
+	d.save()
 }
 
 // The gateway hashes compact UTF-8 JSON with sorted names and lowercase
@@ -243,7 +358,7 @@ func credentialBytes(creds map[string]string) []byte {
 	return out.Bytes()
 }
 
-// These v3 manifests use JSON integers, booleans, strings, arrays and objects.
+// Gateway manifests use JSON integers, booleans, strings, arrays and objects.
 // Both the Rust manifest writer and the credential contract use this quoting.
 func writeGatewayJSON(out *bytes.Buffer, value any) {
 	switch v := value.(type) {

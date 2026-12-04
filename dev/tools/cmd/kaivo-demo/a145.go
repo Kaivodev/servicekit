@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	pay "github.com/Kaivodev/protobuf/gen/go/aipay/payment/v1"
@@ -161,18 +162,12 @@ func (t tradeRun) tooEarly() object {
 func (t tradeRun) backdateInstruction() {
 	t.step("Move both instruction anchors past the TTL", func() {
 		ttl := instructionTTL(t.d.env("payment")["AIPAY_PLUGIN_INSTRUCTION_TTL"])
-		seconds := int64((ttl+time.Second-1)/time.Second) + 60
-		require(seconds < t.unpaidSeconds(), "backdate would cross the channel unpaid timeout")
+		seconds := ceilSeconds(ttl) + 60
+		require(seconds < t.unpaidSecondsFromCreation(), "backdate would cross the channel unpaid timeout")
 		t.d.evidence("instruction_ttl", ttl.String())
 		t.d.evidence("backdate_seconds", seconds)
 		t.backdateCreate(seconds, "backdate_audit")
 	})
-}
-
-func (t tradeRun) unpaidSeconds() int64 {
-	n, err := strconv.ParseInt(t.d.required(channelKey(t.channel, "unpaid-timeout")), 10, 64)
-	check(err)
-	return n
 }
 
 func (t tradeRun) submitPath() string { return "/orders/" + t.order + "/forced-close-requests" }
@@ -406,12 +401,52 @@ func (d *driver) runA145NeverSent() {
 	})
 }
 
+// Package admission has already validated SemVer. V4 can publish prereleases
+// as well as versions below the historical EPay v3 minimum.
+func comparePublishedVersions(a, b string) int {
+	a, _, _ = strings.Cut(a, "+")
+	b, _, _ = strings.Cut(b, "+")
+	coreA, preA, _ := strings.Cut(a, "-")
+	coreB, preB, _ := strings.Cut(b, "-")
+	if coreA != coreB {
+		if versionAtLeast(coreA, coreB) {
+			return 1
+		}
+		return -1
+	}
+	if preA == preB {
+		return 0
+	}
+	if preA == "" {
+		return 1
+	}
+	if preB == "" {
+		return -1
+	}
+	return slices.CompareFunc(strings.Split(preA, "."), strings.Split(preB, "."), func(x, y string) int {
+		numericX, numericY := strings.Trim(x, "0123456789") == "", strings.Trim(y, "0123456789") == ""
+		switch {
+		case numericX && !numericY:
+			return -1
+		case numericY && !numericX:
+			return 1
+		case numericX && len(x) != len(y):
+			return len(x) - len(y)
+		default:
+			return strings.Compare(x, y)
+		}
+	})
+}
+
 func (p a144Plugin) newestPublished(d *driver) object {
 	var latest object
-	version := p.minimum
+	version := ""
 	for row := range p.versions(d) {
 		candidate := str(row, p.versionField)
-		if row[p.statusField] == "executed" && row["emergency_disabled"] == false && versionAtLeast(candidate, version) {
+		if row[p.statusField] == "executed" && row["emergency_disabled"] == false && (version == "" || comparePublishedVersions(candidate, version) >= 0) {
+			if !versionAtLeast(candidate, p.minimum) && num(p.publishedManifest(d, row), "abi_version") != 4 {
+				continue
+			}
 			version, latest = candidate, row
 		}
 	}
@@ -509,7 +544,7 @@ func (d *driver) runA145UnpaidBeforeT() {
 	t.step("Distinguish the operator approval from timeout inference", func() {
 		row := oneFact(d.facts("payment", "unpaid_deadline", `SELECT o.last_create_at,a.approved_at,
 			o.last_create_at + make_interval(secs => $3) AS unpaid_deadline, a.approved_at < o.last_create_at + make_interval(secs => $3) AS before_timeout
-			FROM payment_orders o JOIN payment_admin_requests a ON a.id=o.forced_close_request_id WHERE o.id=$1 AND a.id=$2`, t.order, aid, float64(t.unpaidSeconds())), "unpaid deadline")
+			FROM payment_orders o JOIN payment_admin_requests a ON a.id=o.forced_close_request_id WHERE o.id=$1 AND a.id=$2`, t.order, aid, float64(t.unpaidSecondsFromCreation())), "unpaid deadline")
 		require(row["before_timeout"] == true, "approval occurred after the channel unpaid timeout")
 		rows := d.facts("payment", "inferred_close_intents", `SELECT id,occurred_at FROM payment_audit_logs WHERE target_type='order' AND target_id=$1
 			AND action='order.system_close_requested' AND changes#>>'{metadata,reason}'=$2`, t.order, a144Reason)
@@ -525,7 +560,7 @@ func (d *driver) runA145LatePayment() {
 	t.backdateInstruction()
 	aid := t.forcedClose("Close the unpaid order with a known upstream binding.", boundClose)
 	t.step("Make the simulator report the bound order closed", func() {
-		fields := object{"query_addtime_backdate_seconds": t.unpaidSeconds() + 120}
+		fields := object{"query_addtime_backdate_seconds": t.unpaidSecondsFromCreation() + 120}
 		t.setScenario(fields)
 		d.evidence("simulator_scenario", fields)
 	})

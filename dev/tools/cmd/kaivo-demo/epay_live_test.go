@@ -210,7 +210,7 @@ func TestLivePrivateWritesAndReport(t *testing.T) {
 				t.Error("seal received the wrong canonical bytes")
 			}
 			fmt.Fprintf(w, `{"code":200,"data":{"credentials_ref":"sealed","credentials_sha256":%q,"ignored":%q}}`, digest, testKey)
-		case "/channel-accounts/requests", "/channel-accounts/approvals/test/assertions":
+		case "/channel-accounts/requests", "/channel-accounts/approvals/test/assertions", "/plugin-enables/requests", "/plugin-enables/approvals/test/assertions":
 			fmt.Fprintf(w, `{"code":200,"data":{"request_bytes":%q,"config_json":%q}}`, approvalBytes, config)
 		case "/verification/accounts/requests":
 			fmt.Fprintf(w, `{"code":400,"msg":%q}`, testKey+testPID)
@@ -228,6 +228,8 @@ func TestLivePrivateWritesAndReport(t *testing.T) {
 				r := op.write(path, path, func() object { return object{"credentials_json": b64.EncodeToString(canonical)} })
 				verifiedCredentialDigest(r, canonical)
 			}
+			op.write("enable/v4/live", "/plugin-enables/requests", func() object { return object{"configuration": object{"config_json": config}} })
+			op.write("enable/v4/live/approver1", "/plugin-enables/approvals/test/assertions", func() object { return object{"assertion": "signature"} })
 			op.write("channel", "/channel-accounts/requests", func() object { return object{"config_json": config} })
 			op.write("assert", "/channel-accounts/approvals/test/assertions", func() object { return object{"assertion": "signature"} })
 		}

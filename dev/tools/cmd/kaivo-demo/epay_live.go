@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -158,11 +159,8 @@ func (d *driver) checkLivePrerequisites(action string) {
 		// The final approved owner material is the manifest of the bound version,
 		// even if a later packages run has replaced the local build directory.
 		for _, code := range []string{epayChannel, epayChannel + "_verify"} {
-			var r object
-			require(d.read("write/setup/"+code+"/"+approvers[len(approvers)-1]+"/result", &r), "missing published "+code+" approval")
-			p := obj(obj(r["material"])["plugin_version"])
-			require(str(p, "plugin_version_id") == d.required("plugin/"+code), "published plugin version mismatch")
-			requireLiveDomain(code, c.gateway.Hostname(), raw(str(p, "manifest_json")))
+			d.required("plugin/" + code)
+			requireLiveDomain(code, c.gateway.Hostname(), encoded(d.setupManifest(code)))
 		}
 	}
 	k := channelKey(liveVariant, "operator-file-sha")
@@ -175,11 +173,20 @@ func (d *driver) checkLivePrerequisites(action string) {
 
 func requireLiveDomain(code, host string, manifest []byte) {
 	var m struct {
-		Code    string
-		Domains []string
+		Code      string
+		Domains   []string
+		ABI       int `json:"abi_version"`
+		Endpoints map[string]inspectedEndpoint
 	}
 	decode(manifest, &m)
 	require(m.Code == code, "published manifest code mismatch")
+	if m.ABI == 4 {
+		require(len(m.Endpoints) > 0, "published v4 package has no endpoints")
+		for _, e := range m.Endpoints {
+			require(e.Fixed == nil && e.Config == "gateway" && slices.Contains(e.Hosts, host), "EPAY_TEST_BASE_URL host is absent from a published v4 gateway endpoint")
+		}
+		return
+	}
 	for _, domain := range m.Domains {
 		if strings.EqualFold(domain, host) {
 			return

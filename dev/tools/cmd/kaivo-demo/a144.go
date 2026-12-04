@@ -260,8 +260,7 @@ func (d *driver) runA144NotFound() {
 func (t tradeRun) backdateA144Create() {
 	d := t.d
 	t.step("开发属主回拨最后建单时间", func() {
-		timeout, err := strconv.ParseInt(d.required(channelKey(t.channel, "unpaid-timeout")), 10, 64)
-		check(err)
+		timeout := t.unpaidSecondsFromCreation()
 		seconds := timeout + 120
 		t.backdateCreate(seconds, "回拨审计")
 		d.evidence("通道未付超时秒数", timeout)

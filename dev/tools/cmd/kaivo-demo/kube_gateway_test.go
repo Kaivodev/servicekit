@@ -92,7 +92,7 @@ func TestKubeGatewayPackages(t *testing.T) {
 		m := object{"code": code, "abi_version": 3, "build": object{"source_commit": strings.Repeat("a", 40)}, "type": pluginWorld(code),
 			"version": old, "domains": []string{host}, "config": object{"unpaid_timeout_seconds": object{"type": "string", "required": true}}}
 		wasm := []byte("test component")
-		validate := func() { d.checkGatewayPackage(code, encoded(m), wasm, "") }
+		validate := func() { d.checkGatewayPackage(code, "", encoded(m), wasm, "", 0, nil) }
 		if msg := failureText(validate); !strings.Contains(msg, code) || !strings.Contains(msg, version) {
 			t.Fatal("old version must identify the plugin and minimum")
 		}
@@ -267,5 +267,146 @@ func TestKubeSettingValidation(t *testing.T) {
 		if (msg == "") != (value == "false") {
 			t.Fatal("incorrect backend approver validation")
 		}
+	}
+}
+
+func TestGatewayV4Endpoints(t *testing.T) {
+	k := fakeKube(t)
+	d := newDriver(k.dir, filepath.Join(k.dir, "servicekit"), "setup")
+	d.demoEnvironment = k
+	const host = "sim.beta.kaivoo.ai"
+	const other = "other.example.test"
+	for _, tc := range []struct {
+		name, address string
+		dev           []string
+		rule          string
+	}{
+		{"HTTPS manifest hostname", "https://" + host + ":8443", nil, ""},
+		{"HTTPS unknown hostname", "https://" + other, nil, "domain_forbidden"},
+		{"HTTP manifest hostname", "http://" + host + ":9080", nil, "https_required"},
+		{"HTTP listed authority", "http://" + other + ":9080", []string{other + ":9080"}, ""},
+		{"HTTP different port", "http://" + other + ":9081", []string{other + ":9080"}, "domain_forbidden"},
+		{"HTTP hostname only", "http://" + host + ":9080", []string{host}, "https_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k.gateway = tc.address
+			msg := failureText(func() {
+				d.checkGatewayEndpoints(md5Channel, []inspectedEndpoint{{Name: "api", Config: "gateway", Hosts: []string{host}}}, tc.dev)
+			})
+			if tc.rule == "" {
+				if msg != "" {
+					t.Fatal(msg)
+				}
+				return
+			}
+			_, authority, _ := strings.Cut(tc.address, "://")
+			for _, want := range []string{md5Channel, authority, host, "development_hosts", tc.rule} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("missing %q in %q", want, msg)
+				}
+			}
+		})
+	}
+}
+
+func TestGatewayV4EndpointDeclarations(t *testing.T) {
+	root := t.TempDir()
+	d := newDriver(root, filepath.Join(root, "servicekit"), "setup")
+	fixed := "https://fixed.example"
+	gateway := inspectedEndpoint{Name: "primary", Config: "gateway", Hosts: []string{}}
+	for _, tc := range []struct {
+		name      string
+		endpoints []inspectedEndpoint
+		want      string
+	}{
+		{"none", nil, "needs endpoints"},
+		{"fixed", []inspectedEndpoint{{Name: "api", Fixed: &fixed}}, "fixed endpoint"},
+		{"both forms", []inspectedEndpoint{{Name: "api", Fixed: &fixed, Config: "gateway", Hosts: []string{}}}, "fixed endpoint"},
+		{"wrong key", []inspectedEndpoint{{Name: "api", Config: "url", Hosts: []string{}}}, "config key"},
+		{"missing hosts", []inspectedEndpoint{{Name: "api", Config: "gateway"}}, "hosts array"},
+		{"second endpoint fixed", []inspectedEndpoint{gateway, {Name: "api", Fixed: &fixed}}, "fixed endpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := failureText(func() { d.checkGatewayEndpoints(md5Channel, tc.endpoints, []string{"127.0.0.1:9080"}) })
+			for _, want := range []string{md5Channel, "127.0.0.1:9080", "hosts", "development_hosts", tc.want} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("missing %q in %q", want, msg)
+				}
+			}
+			if tc.name != "none" && !strings.Contains(msg, `"api"`) {
+				t.Fatal("missing endpoint name", msg)
+			}
+		})
+	}
+}
+
+func TestV4UploadReadsServingGateway(t *testing.T) {
+	for _, target := range []string{"native", "kube"} {
+		t.Run(target, func(t *testing.T) {
+			root := t.TempDir()
+			d := newDriver(root, filepath.Join(root, "servicekit"), "setup")
+			newFakePluginctl(t, d)
+			prebuilt := filepath.Join(root, "packages")
+			writeTestGatewayPackage(prebuilt, md5Channel, encoded(builtV4Manifest("sim-form-md5-trade")))
+			writeTestGatewayPackage(prebuilt, md5Channel+"_verify", encoded(builtV4Manifest("sim-form-md5-verify")))
+			writeConfig := func(role, toml string) {
+				check(atomic(filepath.Join(root, "inputs", "upstream-gateway-"+role, "gateway.toml"), []byte(toml)))
+			}
+			if target == "kube" {
+				t.Setenv("AIPAY_DEMO_NS_SIM", "demo-sim")
+				t.Setenv("AIPAY_DEMO_NS_BUSINESS", "demo-business")
+				t.Setenv("AIPAY_DEMO_NS_RECONCILIATION", "demo-reconciliation")
+				k := fakeKube(t)
+				d.demoEnvironment = k
+				writeConfig = func(role, toml string) {
+					ns := "demo-business"
+					if role == "verification" {
+						ns = "demo-reconciliation"
+					}
+					check(atomic(filepath.Join(k.dir, ns+"_upstream-gateway-"+role+"-config.json"), encoded(object{"data": object{"gateway.toml": toml}})))
+				}
+			}
+			authority := strings.TrimPrefix(d.addresses().gateway, "http://")
+			valid := testGatewayCaps + fmt.Sprintf("mode = \"development\"\ndevelopment_hosts = [%q]", authority)
+			empty := testGatewayCaps + `mode = "development"`
+			writeConfig("trade", valid)
+			writeConfig("verification", empty)
+			t.Setenv(pluginABIEnv, "4")
+			build := func() { d.buildGatewayPackages(prebuilt, "", md5Channel, md5Channel+"_verify") }
+			if msg := failureText(build); !strings.Contains(msg, md5Channel+"_verify") || !strings.Contains(msg, "domain_forbidden") {
+				t.Fatal("wrong verification config", msg)
+			}
+			writeConfig("verification", valid)
+			build()
+			writeConfig("trade", empty)
+			d.upload(md5Channel + "_verify")
+			if msg := failureText(func() { d.upload(md5Channel) }); !strings.Contains(msg, authority) || !strings.Contains(msg, "domain_forbidden") {
+				t.Fatal("upload reused old trade config", msg)
+			}
+			writeConfig("trade", valid)
+			hostsOnly := strings.TrimPrefix(valid, testGatewayCaps)
+			writeConfig("verification", hostsOnly)
+			expectMissing := func(f func()) {
+				t.Helper()
+				msg := failureText(f)
+				for _, want := range []string{"upstream-gateway-verification", "op.query_payment@1", "query.inferred-close@1"} {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("missing %s in %s", want, msg)
+					}
+				}
+			}
+			expectMissing(build)
+			d.upload(md5Channel)
+			expectMissing(func() { d.upload(md5Channel + "_verify") })
+			writeConfig("verification", hostsOnly+"\nenabled_capabilities = [\n]")
+			if msg := failureText(func() { d.upload(md5Channel + "_verify") }); !strings.Contains(msg, "enabled_capabilities must be a single top-level") {
+				t.Fatal(msg)
+			}
+			writeConfig("verification", testGatewayCaps+"[tls]\ndevelopment_hosts = []")
+			d.upload(md5Channel)
+			if msg := failureText(func() { d.upload(md5Channel + "_verify") }); !strings.Contains(msg, "single top-level") {
+				t.Fatal("upload reused old verification config", msg)
+			}
+		})
 	}
 }

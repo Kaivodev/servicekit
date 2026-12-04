@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strconv"
@@ -51,7 +52,7 @@ func materialBytes(b []byte, desc pr.MessageDescriptor, m object) []byte {
 			}
 			b = binary.BigEndian.AppendUint32(b, uint32(f.Number()))
 		} else if f.HasOptionalKeyword() {
-			if v == nil && (k == "expected_plugin_control_version" || k == "credentials_sha256" ||
+			if v == nil && (f.FullName() == "aipay.payment.v1.PluginEnableChange.configuration_change" || k == "expected_plugin_control_version" || k == "credentials_sha256" ||
 				f.FullName() == "aipay.payment.v1.ChannelAccountConfiguration.payment_instruction_ttl_seconds") {
 				continue
 			}
@@ -157,6 +158,16 @@ func matchesProposal(material, sent object) bool {
 	return true
 }
 
+func matchesPaymentEnable(material, sent object) bool {
+	if sent["configuration"] == nil {
+		return material["configuration_change"] == nil && matchesProposal(material, sent)
+	}
+	change := obj(material["configuration_change"])
+	fields := maps.Clone(sent)
+	delete(fields, "configuration")
+	return change["previous"] != nil && reflect.DeepEqual(change["replacement"], sent["configuration"]) && matchesProposal(material, fields)
+}
+
 // Owners echo timestamps at microsecond precision ("...:22.000000Z") even when
 // the request used whole seconds ("...:22Z"). Compare such values as instants.
 func sameInstant(a, b any) bool {
@@ -184,13 +195,15 @@ func (proposer *browser) approve(label, owner, path, assertPath string, body obj
 	material := obj(r["material"])
 	operation := obj(material[str(material, "kind")])
 	var sent object
-	if d.privateChannelApproval(path) {
+	if d.privateChannelApproval(path, label) {
 		sent = normalized(body)
 	} else {
 		d.read("write/"+d.scope+"/"+label+"/body", &sent)
 	}
 	if sent != nil {
 		switch {
+		case path == "/plugin-enables/requests":
+			require(matchesPaymentEnable(operation, sent), "payment plugin enable material differs from the submitted replacement")
 		case sent["change"] != nil:
 			require(matchesProposal(operation, obj(sent["change"])), "owner proposal differs from submitted change")
 		case sent["draft_id"] != nil:

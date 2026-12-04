@@ -458,8 +458,7 @@ func (t tradeRun) awaitNotification(tradeNo string) {
 }
 
 func (t tradeRun) backdateUnpaid() {
-	seconds, err := strconv.ParseInt(t.d.required(channelKey(t.channel, "unpaid-timeout")), 10, 64)
-	check(err)
+	seconds := t.unpaidSecondsFromCreation()
 	fields := object{"query_addtime_backdate_seconds": seconds + 120}
 	t.setScenario(fields)
 	t.d.evidence("未付超时（秒）", seconds)

@@ -296,10 +296,43 @@ def gateway_inputs(root, admin, passwords, compose):
             "GATEWAY_DATABASE_URL": database_url(admin, db, password, db, prefix=""),
         })
         write(inputs / "kek", secrets.token_bytes(32))
-        write(inputs / "gateway.toml", gateway_toml(name, compose=compose))
+        write(inputs / "gateway.toml", gateway_toml(name, compose=compose, root=root))
 
 
-def gateway_toml(name, *, compose=False, plaintext=False):
+# Capabilities implemented by upstream-gateway at 154f0af.
+GATEWAY_CAPABILITIES = (
+    "abi.v3@1", "callback.any-ack-status@1", "callback.any-body@1", "callback.any-method@1",
+    "callback.event-payment@1", "callback.event-refund@1", "callback.route-content@1",
+    "callback.route-url@1", "create.deferred@1", "create.late-upstream-id@1", "create.offline@1",
+    "crypto.aead-open@1", "crypto.digest@1", "crypto.hmac@1", "crypto.rsa-sign@1",
+    "crypto.rsa-verify@1", "http.conflict-refusal@1", "http.fault-500@1", "http.secret-form@1",
+    "http.secret-header@1", "http.secret-json@1", "http.secret-query@1", "instruction.form-post@1",
+    "instruction.qr@1", "instruction.redirect@1", "op.callback@1", "op.close_payment@1",
+    "op.create_payment@1", "op.create_refund@1", "op.query_payment@1", "op.query_refund@1",
+    "order.state@1", "query.inferred-close@1",
+)
+
+
+def native_gateway_plugin_settings(root=None):
+    families = (WORKSPACE / "upstream-gateway/plugins").glob("*/trade/manifest.json")
+    if not any(manifest.is_file() for manifest in families):
+        return {}
+    # The stack keeps running the gateway it last built, and older gateways refuse
+    # unknown keys. With a built binary, add the keys only if it knows both names
+    # (serde keeps field names in the binary); rebuild first, then rerun demo-config.
+    binary = root / "bin/upstream-gateway" if root is not None else None
+    if binary is not None and binary.is_file():
+        data = binary.read_bytes()
+        if not all(key in data for key in (b"development_hosts", b"enabled_capabilities")):
+            return {}
+    return {"development_hosts": ["127.0.0.1:9080"], "enabled_capabilities": GATEWAY_CAPABILITIES}
+
+
+def gateway_setting_lines(settings):
+    return "".join(f"{key} = {json.dumps(value)}\n" for key, value in settings.items())
+
+
+def gateway_toml(name, *, compose=False, plaintext=False, root=None):
     listen = "0.0.0.0" if compose else "127.0.0.1"
     peer = GATEWAYS[name]
     config = f'''role = "{name.removeprefix('upstream-gateway-')}"
@@ -312,6 +345,8 @@ local_kek_file = "kek"
 allow_loopback_http = true
 allow_uncommitted = false
 '''
+    if not compose:
+        config += gateway_setting_lines(native_gateway_plugin_settings(root))
     if plaintext:
         return config + f'''transport = "plaintext"
 
@@ -354,6 +389,34 @@ def enable_gateway_migration(root):
         write(path, "".join(lines))
 
 
+def enable_gateway_plugins(root):
+    """Add missing v4 settings to native gateways built from a checkout with v4 families."""
+    settings = native_gateway_plugin_settings(root)
+    if not settings:
+        return
+    import tomllib
+
+    updates = {}
+    for name in GATEWAYS:
+        path = root / "inputs" / name / "gateway.toml"
+        if not path.is_file():
+            continue
+        text = path.read_text()
+        config = tomllib.loads(text)
+        keys = [line.partition("=")[0].strip() for line in text.splitlines()]
+        if config.get("mode") != "development" or keys.count("mode") != 1:
+            raise ValueError(name + " gateway.toml must contain exactly one development mode line")
+        for key in settings:
+            if keys.count(key) > int(key in config):
+                raise ValueError(f"{name} gateway.toml must declare {key} only at the top level")
+        missing = {key: value for key, value in settings.items() if key not in config}
+        if missing:
+            # Prepending keeps the settings at the top level for both native transports.
+            updates[path] = gateway_setting_lines(missing) + text
+    for path, text in updates.items():
+        write(path, text)
+
+
 def gateway_client_keys(name):
     prefix = "AIPAY_RECONCILIATION_" if GATEWAYS[name] == "reconciliation" else "AIPAY_"
     return prefix + "UPSTREAM_GATEWAY_ADDRESS", prefix + "UPSTREAM_GATEWAY_SERVER_NAME"
@@ -388,7 +451,7 @@ def switch_gateways(root, plaintext):
     if not (root / "handoff/trade.json").is_file():
         raise ValueError("prepare a fresh stack with gateway identities and databases")
     for name, peer in GATEWAYS.items():
-        write(root / "inputs" / name / "gateway.toml", gateway_toml(name, plaintext=plaintext))
+        write(root / "inputs" / name / "gateway.toml", gateway_toml(name, plaintext=plaintext, root=root))
         env = root / "env" / (peer + ".env")
         values = current_client_env(peer, read_env(env))
         _, server_name = gateway_client_keys(name)
@@ -638,6 +701,8 @@ def upgrade_demo(root, compose=False, *, domain_pool=False):
     if not compose and (root / "transport.plaintext").is_file():
         switch_gateways(root, plaintext=True)
     else:
+        if not compose:
+            enable_gateway_plugins(root)
         enable_gateway_migration(root)
     review = root / "inputs/payment/seller-reviews.json"
     if not review.exists():

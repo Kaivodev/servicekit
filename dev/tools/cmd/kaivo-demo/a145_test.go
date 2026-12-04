@@ -204,3 +204,15 @@ func TestA145ApprovalVectorsAndResume(t *testing.T) {
 		})
 	}
 }
+
+func TestA145PublishedVersionOrder(t *testing.T) {
+	order := []string{"0.0.1", "0.1.0-alpha", "0.1.0-alpha.9", "0.1.0-alpha.10", "0.1.0-alpha.x", "0.1.0-beta", "0.1.0", "0.2.0"}
+	for i, a := range order {
+		for j, b := range order {
+			n := comparePublishedVersions(a+"+build", b)
+			if (n < 0) != (i < j) || (n > 0) != (i > j) {
+				t.Errorf("%s vs %s = %d", a, b, n)
+			}
+		}
+	}
+}

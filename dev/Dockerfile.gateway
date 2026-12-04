@@ -4,7 +4,6 @@ RUN cargo install --locked --version 1.263.0 wasm-tools
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-COPY guest/sdk guest/sdk
 COPY wit wit
 COPY proto proto
 RUN cargo build --release --locked -p upstream-gateway

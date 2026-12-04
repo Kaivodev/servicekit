@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
-	"strconv"
 	"time"
 )
 
@@ -47,11 +46,6 @@ func instructionTTL(raw string) time.Duration {
 	return ttl
 }
 
-func unpaidTimeoutSeconds(raw string) int64 {
-	ttl := instructionTTL(raw)
-	return int64((ttl + time.Hour + time.Second - 1) / time.Second)
-}
-
 func (d *driver) approveChannelRisk(variant, channel, effectiveAt string) {
 	label := channelKey(variant, "risk")
 	policy := d.approveRiskVersion(label, d.key(label), channel, effectiveAt, 0, 60)
@@ -78,7 +72,7 @@ type channelSpec struct {
 
 func channelSetup(code, address, timeout string) channelSpec {
 	if code == epayChannel {
-		query := object{"gateway": address, "pid": "1001", "unpaid_timeout_seconds": timeout}
+		query := object{"gateway": address, "pid": "1001", unpaidTimeoutField: timeout}
 		trade := maps.Clone(query)
 		trade["product_name"] = "Demo payment"
 		return channelSpec{name: "Demo EPay V1", priority: 1, minAmount: "101", maxAmount: "10000000",
@@ -143,7 +137,7 @@ func (d *driver) channelConfiguration(spec channelSpec, channel, code, ref, sha 
 		"channel_account_id": channel, "channel_code": code, "name": spec.name, "seller_account_id": seller,
 		"seller_review_sha256": b64.EncodeToString(digest), "payment_methods": []string{"alipay"}, "fiat_currency": "CNY",
 		"min_amount_fiat_minor": spec.minAmount, "max_amount_fiat_minor": spec.maxAmount, "daily_limit_fiat_minor": "100000000",
-		"priority": spec.priority, "weight": 1, "config_json": b64.EncodeToString(encoded(spec.tradeConfig)), "enabled": enabled, "callback_source_cidrs": d.callbackCIDRs(),
+		"priority": spec.priority, "weight": 1, "config_json": accountConfigJSON(spec.tradeConfig), "enabled": enabled, "callback_source_cidrs": d.callbackCIDRs(),
 		"credentials_ref": ref, "credentials_sha256": sha,
 	}
 }
@@ -159,10 +153,9 @@ func (d *driver) setupChannel(variant string) {
 	step := func(label string, run func()) { d.step(channelStepName(variant, label), run) }
 	epay := code == epayChannel
 	var timeout string
+
 	if epay {
-		timeout = strconv.FormatInt(unpaidTimeoutSeconds(d.env("payment")["AIPAY_PLUGIN_INSTRUCTION_TTL"]), 10)
-		require(d.value(key("unpaid-timeout"), func() string { return timeout }) == timeout,
-			"payment instruction TTL changed since EPay channel setup")
+		timeout = d.prepareEPayTimeout(variant).Value
 	}
 	var spec channelSpec
 	if live {
@@ -260,7 +253,21 @@ func (d *driver) setupChannel(variant string) {
 			// The previous failed binding cached a request body with the pre-repair channel version.
 			label = "enable-plugin-merchant-key"
 		}
-		submit(label, "plugin-enables", object{"channel_account_id": ch, "plugin_version_id": plugin, "expected_control_version": version(), "expected_plugin_control_version": pluginVersion})
+		abi := num(d.setupManifest(code), "abi_version")
+		channelVersion := version()
+		if live && abi == 4 {
+			// Private approval bodies are reconstructed on retry. Only the
+			// original public version fences may accompany this idempotency key.
+			fencesKey := key("enable-plugin/v4/versions")
+			versions := [2]int64{channelVersion, pluginVersion}
+			if !d.read(fencesKey, &versions) {
+				d.put(fencesKey, versions)
+			}
+			channelVersion, pluginVersion = versions[0], versions[1]
+		}
+		body := object{"channel_account_id": ch, "plugin_version_id": plugin, "expected_control_version": channelVersion, "expected_plugin_control_version": pluginVersion}
+		label = d.paymentEnable(label, body, abi, explicitConfiguration(abi, abi), variant, spec.tradeConfig)
+		submit(label, "plugin-enables", body)
 	})
 	step("通道启用", func() {
 		for _, effective := range []string{key("effective/channel"), "effective/merchant", key("effective/risk")} {
@@ -319,15 +326,16 @@ func (d *driver) setupChannel(variant string) {
 	})
 	step("核验账户与启用", func() {
 		p := "/verification/accounts"
-		c := object{
-			"verification_account_id": verifyID, "channel_account_id": ch, "name": "Demo query",
-			"config_json":     b64.EncodeToString(encoded(spec.queryConfig)),
-			"credentials_ref": d.required(key("query-ref")), "credentials_sha256": d.required(key("query-digest")),
-		}
+		c := d.queryAccountConfig(variant, ch, verifyID, "Demo query", spec.queryConfig)
 		op.approve(key("verification-account"), "reconciliation", p+"/requests", p, object{"change": object{"expected_control_version": 0, "configuration": c}})
 		v := op.api("GET", p+"/"+verifyID, "", nil)
+		label := "verification-enable"
+		if num(d.setupManifest(code+"_verify"), "abi_version") == 4 {
+			label += "/v4"
+			v = ensureVerificationConfig(op, key(label), v, c)
+		}
 		p = "/verification/enables"
-		op.approve(key("verification-enable"), "reconciliation", p+"/requests", p, object{"verification_account_id": verifyID, "expected_control_version": num(v, "control_version"), "plugin_version_id": d.required("plugin/" + code + "_verify")})
+		op.approve(key(label), "reconciliation", p+"/requests", p, object{"verification_account_id": verifyID, "expected_control_version": num(v, "control_version"), "plugin_version_id": d.required("plugin/" + code + "_verify")})
 	})
 }
 

@@ -37,6 +37,63 @@ class Configuration(unittest.TestCase):
                     self.assertEqual(settings["mode"], "development")
                     self.assertIs(settings["migrate_on_start"], True)
 
+    def test_native_gateway_plugin_settings(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cfg, "WORKSPACE", Path(tmp)):
+            family = Path(tmp) / "upstream-gateway/plugins/sim-form-md5"
+            (family / "verify").mkdir(parents=True)
+            (family / "verify/manifest.json").touch()
+            for has_trade in (False, True):
+                if has_trade:
+                    (family / "trade").mkdir()
+                    (family / "trade/manifest.json").touch()
+                for name in cfg.GATEWAYS:
+                    for plaintext, compose in ((False, False), (True, False), (False, True)):
+                        config = tomllib.loads(cfg.gateway_toml(name, plaintext=plaintext, compose=compose))
+                        if has_trade and not compose:
+                            self.assertEqual(config["development_hosts"], ["127.0.0.1:9080"])
+                            self.assertEqual(config["enabled_capabilities"], list(cfg.GATEWAY_CAPABILITIES))
+                        else:
+                            self.assertNotIn("development_hosts", config)
+                            self.assertNotIn("enabled_capabilities", config)
+
+    def test_existing_native_gateway_plugin_settings(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cfg, "WORKSPACE", Path(tmp)):
+            root = Path(tmp) / "state"
+            paths = [root / "inputs" / name / "gateway.toml" for name in cfg.GATEWAYS]
+            for path in paths:
+                path.parent.mkdir(parents=True)
+                path.write_text(cfg.gateway_toml(path.parent.name))
+            old = [path.read_bytes() for path in paths]
+            cfg.enable_gateway_plugins(root)
+            self.assertEqual([path.read_bytes() for path in paths], old)
+            trade = Path(tmp) / "upstream-gateway/plugins/sim-form-md5/trade"
+            trade.mkdir(parents=True)
+            (trade / "manifest.json").touch()
+            # A stack still running a gateway built before the keys existed keeps its files.
+            binary = root / "bin/upstream-gateway"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"\x7fELF older gateway development_hosts only")
+            cfg.enable_gateway_plugins(root)
+            self.assertEqual([path.read_bytes() for path in paths], old)
+            self.assertNotIn("development_hosts", tomllib.loads(cfg.gateway_toml(next(iter(cfg.GATEWAYS)), root=root)))
+            binary.write_bytes(b"\x7fELF development_hosts enabled_capabilities")
+            paths[1].write_text('development_hosts = ["custom:8080"]\n' + paths[1].read_text())
+            cfg.enable_gateway_plugins(root)
+            for path, host in zip(paths, ("127.0.0.1:9080", "custom:8080"), strict=True):
+                config = tomllib.loads(path.read_text())
+                self.assertEqual(config["development_hosts"], [host])
+                self.assertEqual(config["enabled_capabilities"], list(cfg.GATEWAY_CAPABILITIES))
+            with patch.object(cfg, "write", side_effect=AssertionError("unexpected rewrite")):
+                cfg.enable_gateway_plugins(root)
+            for bad in ('mode = "development"\nmode = "development"', '[tls]\nmode = "development"',
+                        'mode = "development"\n[tls]\nmode = "development"',
+                        'mode = "development"\n[tls]\ndevelopment_hosts = []',
+                        'mode = "production"', 'mode = "development"\ndevelopment_hosts = ['):
+                paths[0].write_text(bad)
+                with self.assertRaises(ValueError):
+                    cfg.enable_gateway_plugins(root)
+                self.assertEqual(paths[0].read_text(), bad)
+
     def test_telegram_adoption_switch(self):
         for value, expected in ((None, True), ("on", True), ("off", False)):
             env = {} if value is None else {"AIPAY_DEV_TELEGRAM_ADOPTION": value}

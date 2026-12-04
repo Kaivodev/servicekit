@@ -145,13 +145,19 @@ func TestPaymentDevOwnerEnvironment(t *testing.T) {
 }
 
 func TestA144ReadsEnabledPackages(t *testing.T) {
+	t.Run("v3 string", func(t *testing.T) { testA144ReadsEnabledPackages(t, 3, "4320") })
+	t.Run("v4 decimal string", func(t *testing.T) { testA144ReadsEnabledPackages(t, 4, "3600") })
+	t.Run("v4 JSON number", func(t *testing.T) { expectFailure(t, func() { testA144ReadsEnabledPackages(t, 4, 3600) }) })
+}
+
+func testA144ReadsEnabledPackages(t *testing.T, abi int64, timeout any) {
 	root := t.TempDir()
 	d := newDriver(root, "", a144NotFound)
 	d.put("uuid/channel/epay_v1", "channel")
 	d.put("uuid/verify-account/epay_v1", "verification")
-	d.put("unpaid-timeout/epay_v1", "4320")
+	d.put("unpaid-timeout/epay_v1", configuredEPayTimeout(12*time.Minute, abi))
 	hash := bytes.Repeat([]byte{7}, 32)
-	config := b64.EncodeToString(encoded(object{"gateway": d.addresses().gateway, "pid": "1001", "unpaid_timeout_seconds": "4320"}))
+	config := b64.EncodeToString(encoded(object{"gateway": d.addresses().gateway, "pid": "1001", "unpaid_timeout_seconds": timeout}))
 	op := d.browser("operations")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -167,6 +173,10 @@ func TestA144ReadsEnabledPackages(t *testing.T) {
 				c["verification_account_id"] = "verification"
 			}
 			data = object{"configuration": c, "enabled": true, "control_version": 3, "plugin_version_id": id}
+		case "/approvals/payment/approval":
+			data = testPublication(epayChannel, "bound-trade", "0.4.0", abi, hash)
+		case "/approvals/reconciliation/approval":
+			data = testPublication(epayChannel+"_verify", "bound-verify", "0.3.0", abi, hash)
 		case "/plugins", "/verification/plugins":
 			p := object{"code": epayChannel, "version": "0.4.0", "publication_status": "executed", "plugin_version_id": "bound-trade",
 				"emergency_disabled": false, "package_sha256": b64.EncodeToString(hash), "publication_approval_request_id": "approval"}
@@ -187,6 +197,7 @@ func TestA144ReadsEnabledPackages(t *testing.T) {
 	}))
 	defer server.Close()
 	op.addr = strings.TrimPrefix(server.URL, "http://")
+	setPublicationReviewer(d, op.addr)
 	pins := d.a144Plugins()
 	if pins[epayChannel] != "bound-trade" || pins[epayChannel+"_verify"] != "bound-verify" {
 		t.Fatal("did not resolve the actual bound packages")
@@ -215,6 +226,8 @@ func TestA144SwitchUsesCurrentOwnerVersions(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var data object
 				switch r.Method + " " + strings.TrimPrefix(r.URL.Path, op.prefix) {
+				case "GET /approvals/" + p.owner + "/approved":
+					data = testPublication(p.code, "new", p.minimum, 3, digest)
 				case "GET " + p.plugins:
 					data = object{"items": []object{{"code": p.code, p.versionField: p.minimum, p.statusField: "executed",
 						"plugin_version_id": "new", "publication_approval_request_id": "approved", "package_sha256": b64.EncodeToString(digest),
@@ -243,6 +256,7 @@ func TestA144SwitchUsesCurrentOwnerVersions(t *testing.T) {
 			}))
 			defer server.Close()
 			op.addr = strings.TrimPrefix(server.URL, "http://")
+			setPublicationReviewer(d, op.addr)
 			switchVersion := func() { p.upgrade(d, p.minimum, "") }
 			if why := failureText(switchVersion); !strings.Contains(why, "test approval boundary") || proposals.Load() != 1 {
 				t.Fatal("failed to propose a switch from the enabled account", why)

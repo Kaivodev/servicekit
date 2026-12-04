@@ -286,16 +286,16 @@ func (b *browser) portalAPI(method, path, key string, body object, grant string,
 func (b *browser) post(path string, body object) object { return b.api("POST", path, "", body) }
 
 // Config proposals and both assertion responses carry the PID in signed material.
-func (d *driver) privateChannelApproval(path string) bool {
+func (d *driver) privateChannelApproval(path, label string) bool {
 	return d.liveEPay && ((strings.HasPrefix(path, "/channel-accounts/") && path != "/channel-accounts/credentials") ||
-		strings.HasPrefix(path, "/verification/accounts/"))
+		strings.HasPrefix(path, "/verification/accounts/") || strings.HasPrefix(path, "/plugin-enables/") && strings.Contains("/"+label+"/", "/v4/"))
 }
 
 // Rebuild private bodies in memory. Recover their results from the owner
 // with the same key and the original assertion after an ambiguous write.
 func (b *browser) write(label, path string, makeBody func() object) object {
 	d := b.d
-	privateApproval := d.privateChannelApproval(path)
+	privateApproval := d.privateChannelApproval(path, label)
 	seal := path == "/channel-accounts/credentials" || path == "/verification/credentials"
 	privateResult := privateApproval || d.liveEPay && seal
 	k := "write/" + d.scope + "/" + label

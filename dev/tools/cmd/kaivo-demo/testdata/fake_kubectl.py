@@ -69,6 +69,10 @@ elif verb == "get":
     elif args[0] == "secret":
         value = os.environ["DEMO_TEST_VALUE"]
         print(json.dumps({"data": {key:base64.b64encode(value.encode()).decode() for key in ("uri","bot-token","telegram-webhook-secret")}}))
+    elif args[0] == "configmap" and args[1] in ("upstream-gateway-trade-config", "upstream-gateway-verification-config"):
+        sim_ns = os.getenv("AIPAY_DEMO_NS_SIM", "kaivo-sim")
+        gateway = f'development_hosts = ["upstream-sim.{sim_ns}.svc.cluster.local:9080"]\n'
+        print(json.dumps({"data": {"gateway.toml": gateway}}))
     elif args[:2] == ["configmap","backend-config"]:
         print(json.dumps({"data":{"AIPAY_TELEGRAM_WEBHOOK_URL":"https://merchant.aipay.test/telegram/webhook"}}))
     elif args[0] == "configmap" and args[1] in ("ledger-config", "payment-config", "reconciliation-config"):
