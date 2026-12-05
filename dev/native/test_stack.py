@@ -337,8 +337,8 @@ class Configuration(unittest.TestCase):
         # the settings added for the second bot and seller notices (A149).
         # Fix the volatile env inputs and substitute the temporary state path.
         for compose, expected in (
-            (False, "56b32affe628ae8ccee42577edd51cd2b88a5bbcbeb830d5f1be0a6c3de58763"),
-            (True, "dcc24f3f4ab505ce73f968259c990c2f2b61dd23cd951e04badec6494a618f79"),
+            (False, "533a5eabcc8f30f8efb236b2f6534b3b9e4b7c3dbdabebd82db653afa552ec3c"),
+            (True, "692ea43bce714e3b8d6547900d3321c52fc1f120579427952eeb8589fe42a592"),
         ):
             with self.subTest(compose=compose), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ, {}, clear=True), patch.object(cfg, "generate_inputs"), \
@@ -781,6 +781,12 @@ else:
                 cfg.save_env(root / "env/iam.env", {"AIPAY_DATABASE_URL": "iam-runtime"})
                 cfg.save_env(root / "env/payment.env", {"AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE": "custom-review.json"})
                 upstream_identity = None
+                # An operator's explicit value survives the upgrade.
+                if compose:
+                    cfg.save_env(root / "env/reconciliation.env", {"AIPAY_RECONCILIATION_VERIFICATION_ALLOW_HTTP": "off"})
+                    cfg.upgrade_demo(root, compose=True)
+                    self.assertEqual(cfg.read_env(root / "env/reconciliation.env")["AIPAY_RECONCILIATION_VERIFICATION_ALLOW_HTTP"], "off")
+                    cfg.save_env(root / "env/reconciliation.env", {})
                 seed = None
                 for _ in range(2):
                     if compose:
@@ -805,6 +811,7 @@ else:
                         upstream_identity = identity
                     self.assertTrue(identity == upstream_identity)
                     self.assertEqual(envs["payment"]["AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"], "custom-review.json")
+                    self.assertEqual(envs["reconciliation"]["AIPAY_RECONCILIATION_VERIFICATION_ALLOW_HTTP"], "on")
                     self.assertEqual(json.loads((root / "inputs/iam/routes.json").read_bytes()), cfg.routes())
                     self.assertEqual(cfg.read_env(root / "env/iam-sellers.env"),
                                      {"AIPAY_IAM_SELLERS_DATABASE_URL": "iam-owner"})

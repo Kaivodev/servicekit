@@ -715,7 +715,9 @@ def upgrade_demo(root, compose=False, *, domain_pool=False):
                    "AIPAY_LEDGER_DEV_USD_RATES_FILE": str(inputs("ledger") / "usd-rates.json"),
                    "AIPAY_LEDGER_PAYMENT_SERVER_NAME": "payment",
                    "AIPAY_LEDGER_PAYMENT_JWKS_FILE": str(public / "payment.jwks")},
-        "reconciliation": {},
+        # ABI v4 verification accounts check the configured base URL type; the
+        # native simulator gateway URL is HTTP, like payment's test-only switch.
+        "reconciliation": {"AIPAY_RECONCILIATION_VERIFICATION_ALLOW_HTTP": "on"},
         "payment": {"AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE": str(inputs("payment") / "seller-reviews.json")},
     }
     for svc, additions in changes.items():
@@ -723,6 +725,8 @@ def upgrade_demo(root, compose=False, *, domain_pool=False):
         values = current_client_env(svc, read_env(path))
         if svc == "payment" and values.get("AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"):
             del additions["AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"]
+        if svc == "reconciliation" and "AIPAY_RECONCILIATION_VERIFICATION_ALLOW_HTTP" in values:
+            del additions["AIPAY_RECONCILIATION_VERIFICATION_ALLOW_HTTP"]
         settings = demo_settings(root, svc, compose)
         if svc == "backend":
             for key in ("AIPAY_TELEGRAM_KEY_MESSAGE_TTL", "AIPAY_TELEGRAM_MONITOR_INTERVAL"):
@@ -840,7 +844,8 @@ def prepare(root, admin, cache, queue, compose=False, *, domain_pool=False):
                               PAYMENT_EVENT_KEYS_FILE=public / "payment.jwks", RECONCILIATION_MARKET="on",
                               RECONCILIATION_MARKET_DEVELOPMENT_FILE=inputs / "market.json",
                               RECONCILIATION_COVERAGE_DEVELOPMENT_FILE=inputs / "coverage.json",
-                              RECONCILIATION_VERIFICATION="on", RECONCILIATION_LATE_PAYMENT_WINDOW="5s",
+                              RECONCILIATION_VERIFICATION="on", RECONCILIATION_VERIFICATION_ALLOW_HTTP="on",
+                              RECONCILIATION_LATE_PAYMENT_WINDOW="5s",
                               RECONCILIATION_ADMIN="on", RECONCILIATION_ADMIN_PAYMENT_ADDRESS=address("payment", compose),
                               RECONCILIATION_ADMIN_RP_ID=rp_id, RECONCILIATION_ADMIN_ORIGINS=platform_origin,
                               RECONCILIATION_DISPUTE_REGISTRY="on", RECONCILIATION_WEBAUTHN_RP_ID=rp_id, RECONCILIATION_WEBAUTHN_ORIGINS=platform_origin,
