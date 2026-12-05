@@ -149,8 +149,11 @@ func (t tradeRun) awaitOrderStatus(status string) object {
 	if status == "cancelled" {
 		timeout = 12 * time.Minute
 	}
+	if t.timing.abi == 4 {
+		t.d.login("operations")
+	}
 	var order object
-	t.d.waitFor("payment order "+status, timeout, func() bool {
+	t.d.waitFor("payment order "+status, t.afterWaitLimit(timeout), func() bool {
 		order = t.d.browser("operations").api("GET", "/orders/"+t.order, "", nil)
 		return order["status"] == status
 	})

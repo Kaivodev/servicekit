@@ -154,6 +154,7 @@ type tradeRun struct {
 	d                                *driver
 	name, proto, number, order, link string
 	channel, amount                  string
+	timing                           epayOrderTiming
 }
 
 func scenarioOrder(scenario string) (amount, channel string) {
@@ -349,7 +350,7 @@ func (t tradeRun) recordPaidEvidence() bool {
 	return true
 }
 func (t tradeRun) terminal(status string) object {
-	return t.terminalWithin(status, 2*time.Minute)
+	return t.terminalWithin(status, t.afterWaitLimit(2*time.Minute))
 }
 func (t tradeRun) terminalWithin(status string, limit time.Duration) object {
 	d := t.d
@@ -374,12 +375,23 @@ func (d *driver) releaseWaitLimit(trade object, now time.Time, minimum time.Dura
 	return max(minimum, remaining+time.Minute)
 }
 
+// A real unpaid wait can outlive both sessions used to read balances.
+func (t tradeRun) closingBalance(label string) object {
+	if t.timing.abi == 4 {
+		t.d.login("seller")
+		if time.Since(t.d.merchantLoginAt) >= 30*time.Minute {
+			t.d.loginMerchantBot(t.d.scope)
+		}
+	}
+	return t.d.balanceSnapshot(label)
+}
+
 func (t tradeRun) finish(released bool) object {
 	d := t.d
 	k := d.scope + "/" + t.name
 	var before object
 	require(d.read("balances/"+k, &before), "missing baseline")
-	after := normalized(d.balanceSnapshot(k + "/after/" + id()))
+	after := normalized(t.closingBalance(k + "/after/" + id()))
 	h := d.ledgerTrade(t.order)
 	q, n, f := num(h, "escrow_usdt"), num(h, "recipient_usdt"), num(h, "platform_fee_usdt")
 	require(q == n+f, "Q differs from N+F")
@@ -457,12 +469,39 @@ func (t tradeRun) awaitNotification(tradeNo string) {
 	})
 }
 
-func (t tradeRun) backdateUnpaid() {
+// The simulator accepts at most 30 days of addtime backdating. At the real
+// v4 deadline the order already satisfies the upstream age check.
+func unpaidSimulatorFields(secondsFromCreation int64) object {
+	return object{"query_addtime_backdate_seconds": min(secondsFromCreation+120, 30*24*60*60)}
+}
+
+func (t *tradeRun) backdateUnpaid() {
+	t.readEPayOrderTiming()
 	seconds := t.unpaidSecondsFromCreation()
-	fields := object{"query_addtime_backdate_seconds": seconds + 120}
-	t.setScenario(fields)
+	fields := unpaidSimulatorFields(seconds)
+	merchantRace := t.timing.abi == 4 && (t.d.history.Scenario == "cancel" || t.d.history.Scenario == kLedgerCancelEvent)
+	// On resume within the hold, never briefly re-enable normal queries.
+	holdAt := t.timing.unpaidAt().Add(-time.Minute)
+	if !merchantRace || time.Now().Before(holdAt) {
+		t.setScenario(fields)
+	}
 	t.d.evidence("未付超时（秒）", seconds)
 	t.d.evidence("模拟器场景", fields)
+	if t.timing.abi != 4 {
+		return
+	}
+	threshold := t.timing.unpaidAt().Add(2 * time.Minute)
+	if !merchantRace {
+		t.waitUntil(threshold)
+		return
+	}
+	// Payment polls at the unpaid threshold. Both observations could finish
+	// during the 120s slack, before the merchant close or the late cashier.
+	t.d.evidence("simulator_query_hold", object{"from": holdAt, "api_fault": "malformed", "until": "merchant close"})
+	t.reportWait(threshold)
+	t.d.sleepUntil(holdAt)
+	t.setScenario(object{"query_addtime_backdate_seconds": fields["query_addtime_backdate_seconds"], "api_fault": "malformed"})
+	t.d.sleepUntil(threshold)
 }
 
 const cancellationObservations = `SELECT id,verified_at,convert_from(record_json,'UTF8')::jsonb->>'Outcome' AS outcome,
@@ -479,7 +518,7 @@ func (t tradeRun) awaitFirstUnpaid(configured string, limit time.Duration) (late
 	d := t.d
 	var rows []object
 	var first object
-	d.waitFor("first independent closed/unpaid", limit, func() bool {
+	d.waitFor("first independent closed/unpaid", t.firstUnpaidLimit(limit), func() bool {
 		rows = t.observations()
 		for _, r := range rows {
 			if r["outcome"] == "closed_unpaid" {
@@ -506,7 +545,7 @@ func unpaidObservationTiming(first object, configured string) latePaymentTiming 
 
 func (t tradeRun) awaitUnpaidCancellation(configured string) (object, time.Duration) {
 	timing, _ := t.awaitFirstUnpaid(configured, 2*time.Minute)
-	return t.terminalWithin("CANCELLED", max(2*time.Minute, timing.observationTimeout())), timing.window
+	return t.terminalWithin("CANCELLED", t.afterWaitLimit(max(2*time.Minute, timing.observationTimeout()))), timing.window
 }
 
 // Payment may start the release review first, so either kind of paid evidence counts.
@@ -556,6 +595,29 @@ func (t tradeRun) inferredCloseEvidence() {
 	require(len(events) > 0, "missing cancellation verification request")
 }
 
+func (t *tradeRun) merchantClose(late bool) {
+	d := t.d
+	t.readEPayOrderTiming()
+	if t.timing.abi == 4 {
+		// Older checkpoints can already contain the merchant close.
+		t.step("Wait for the unpaid simulator order", t.backdateUnpaid)
+	}
+	t.step("关单", func() {
+		if t.timing.abi != 4 {
+			t.backdateUnpaid()
+		}
+		if late {
+			d.rows("reconciliation", "database forward warm-up", "SELECT 1 AS ok")
+		}
+		d.epay("v2", "/api/pay/close", url.Values{"out_trade_no": {t.number}})
+	})
+	if t.timing.abi == 4 {
+		t.step("Restore simulator queries after the merchant close", func() {
+			t.setScenario(unpaidSimulatorFields(t.unpaidSecondsFromCreation()))
+		})
+	}
+}
+
 func (d *driver) cancel(late bool) {
 	name := "未付"
 	if late {
@@ -563,13 +625,7 @@ func (d *driver) cancel(late bool) {
 	}
 	t := d.trade(name, "v2")
 	configured := d.env("reconciliation")[lateWindowEnv]
-	t.step("关单", func() {
-		t.backdateUnpaid()
-		if late {
-			d.rows("reconciliation", "database forward warm-up", "SELECT 1 AS ok")
-		}
-		d.epay("v2", "/api/pay/close", url.Values{"out_trade_no": {t.number}})
-	})
+	t.merchantClose(late)
 	if !late {
 		if d.scope == kLedgerCancelEvent {
 			t.archiveCancellationWork(true)
@@ -594,7 +650,7 @@ func (d *driver) cancel(late bool) {
 			check(timing.checkDeadline(time.Now()))
 			d.cashier(t.link, true)
 			limit := d.releaseWaitLimit(d.ledgerTrade(t.order), time.Now(), timing.observationTimeout())
-			d.waitFor("independent paid observation after late payment", limit, func() bool {
+			d.waitFor("independent paid observation after late payment", t.afterWaitLimit(limit), func() bool {
 				rows = t.observations()
 				return paidAfterFirst(rows)
 			})
@@ -603,7 +659,7 @@ func (d *driver) cancel(late bool) {
 		d.chainEvidence(t.order)
 		t.inferredCloseEvidence()
 		require(d.ledgerTrade(t.order)["status"] != "CANCELLED" && len(d.rows("ledger", "ledger_trade_authorizations", "SELECT source_event_id FROM ledger_trade_authorizations WHERE order_id=$1 AND event_type='TradeCancellationAuthorized'", t.order)) == 0, "late payment released escrow as unpaid")
-		d.evidence("after", d.balanceSnapshot(d.scope+"/late"))
+		d.evidence("after", t.closingBalance(d.scope+"/late"))
 	})
 	t.release()
 	t.step("无取消授权", func() {
@@ -818,21 +874,26 @@ func (d *driver) orderSessions(s string) {
 		d.required("merchant-account")
 		d.login("seller")
 		d.login("operations")
-		// IAM ends an idle Telegram session after 30 minutes. A merchant logs in
-		// again with /start, which is idempotent for an existing registration.
-		reply := d.bot(fmt.Sprintf("session/%s/%d", s, time.Now().UnixNano()), "/start")
-		if !strings.Contains(reply, "注册或登录已完成") {
-			// IAM counts every /start for this user (setup and earlier scenarios
-			// included), so the driver's local estimate can be short. Retry once
-			// after a full registration window.
-			_, window := startPolicy(d.env("iam"))
-			d.trace(fmt.Sprintf("merchant /start was rejected, waiting one full registration window (%s) before retrying once", window+startMargin))
-			d.sleep(window + startMargin)
-			reply = d.bot(fmt.Sprintf("session/%s/%d", s, time.Now().UnixNano()), "/start")
-		}
-		require(strings.Contains(reply, "注册或登录已完成"), "merchant Telegram login refused")
+		d.loginMerchantBot(s)
 		d.refreshMarket()
 	})
+}
+
+func (d *driver) loginMerchantBot(s string) {
+	// IAM ends an idle Telegram session after 30 minutes. A merchant logs in
+	// again with /start, which is idempotent for an existing registration.
+	reply := d.bot(fmt.Sprintf("session/%s/%d", s, time.Now().UnixNano()), "/start")
+	if !strings.Contains(reply, "注册或登录已完成") {
+		// IAM counts every /start for this user (setup and earlier scenarios
+		// included), so the driver's local estimate can be short. Retry once
+		// after a full registration window.
+		_, window := startPolicy(d.env("iam"))
+		d.trace(fmt.Sprintf("merchant /start was rejected, waiting one full registration window (%s) before retrying once", window+startMargin))
+		d.sleep(window + startMargin)
+		reply = d.bot(fmt.Sprintf("session/%s/%d", s, time.Now().UnixNano()), "/start")
+	}
+	require(strings.Contains(reply, "注册或登录已完成"), "merchant Telegram login refused")
+	d.merchantLoginAt = time.Now()
 }
 
 // This branch can resume after an independently authorized spend of the recipient funds.

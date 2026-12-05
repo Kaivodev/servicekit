@@ -210,20 +210,23 @@ func (d *driver) archivedWork() {
 			return num(row, "version") == num(original, "version")+1 && len(queried) > 0
 		})
 	})
+	t.readEPayOrderTiming()
 	t.step("关闭已验收的未付样本", func() {
 		d.login("seller")
 		d.login("operations")
 		d.refreshMarket()
-		// Restoring an old order can itself register the A140 system intent.
-		order := oneFact(d.facts("payment", "恢复后的订单",
-			"SELECT close_requested,close_reason FROM payment_orders WHERE id=$1", t.order), "order after requeue")
-		if order["close_requested"] == true {
-			t.terminal("CANCELLED")
-			t.setScenario(object{})
-			return
+		// Requeued work may register a system close while the original order ages.
+		closeRequested := func() bool {
+			order := oneFact(d.facts("payment", "恢复后的订单",
+				"SELECT close_requested,close_reason FROM payment_orders WHERE id=$1", t.order), "order after requeue")
+			return order["close_requested"] == true
 		}
-		t.backdateUnpaid()
-		d.epay("v2", "/api/pay/close", url.Values{"out_trade_no": {t.number}})
+		if !closeRequested() {
+			t.backdateUnpaid()
+			if t.timing.abi != 4 || !closeRequested() {
+				d.epay("v2", "/api/pay/close", url.Values{"out_trade_no": {t.number}})
+			}
+		}
 		t.terminal("CANCELLED")
 		t.setScenario(object{})
 	})

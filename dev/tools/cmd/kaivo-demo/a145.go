@@ -159,8 +159,18 @@ func (t tradeRun) tooEarly() object {
 	return v
 }
 
-func (t tradeRun) backdateInstruction() {
-	t.step("Move both instruction anchors past the TTL", func() {
+func (t *tradeRun) backdateInstruction() {
+	t.readEPayOrderTiming()
+	t.step(t.waitLabel("Move both instruction anchors past the TTL", "Wait for instruction expiry"), func() {
+		if t.timing.abi == 4 {
+			// Payment's eligibility view also covers lost creates with no displayed instruction.
+			expiry := timestamp(t.view(), "eligible_at")
+			if expiry.Before(t.timing.payBefore) {
+				expiry = t.timing.payBefore
+			}
+			t.waitUntil(expiry.Add(time.Minute))
+			return
+		}
 		ttl := instructionTTL(t.d.env("payment")["AIPAY_PLUGIN_INSTRUCTION_TTL"])
 		seconds := ceilSeconds(ttl) + 60
 		require(seconds < t.unpaidSecondsFromCreation(), "backdate would cross the channel unpaid timeout")
@@ -308,7 +318,7 @@ func (t tradeRun) forcedClose(reason string, wantBasis pay.OrderCancellationBasi
 			FROM payment_orders o JOIN payment_admin_requests a ON a.id=o.forced_close_request_id WHERE o.id=$1`, t.order), "approved close")
 		require(a["close_reason"] == forcedReason && a["forced_close_request_id"] == aid && a["approved_at"] != nil, "order does not cite the approved close")
 		var rows []object
-		d.waitFor("sequenced cancellation request", 2*time.Minute, func() bool {
+		d.waitFor("sequenced cancellation request", t.afterWaitLimit(2*time.Minute), func() bool {
 			rows = d.rows("payment", "payment_outbox", `SELECT event_id,sequence,cancellation_version,encode(payload,'hex') AS payload FROM payment_outbox
 				WHERE order_id=$1 AND event_type='OrderCancellationVerificationRequested' AND schema_version=1 AND sequence IS NOT NULL`, t.order)
 			return len(rows) > 0
@@ -339,7 +349,7 @@ func (t tradeRun) cancelled(approvalID, verifyPlugin, reason, outcome string) *r
 	var version int64
 	require(d.read("close-version/"+approvalID, &version), "missing cancellation version")
 	t.step("Match the reconciliation request to the payment event", func() {
-		d.waitFor("reconciliation cancellation request", 2*time.Minute, func() bool {
+		d.waitFor("reconciliation cancellation request", t.afterWaitLimit(2*time.Minute), func() bool {
 			rows := d.facts("reconciliation", "verification_request", `SELECT r.event_id,coalesce(to_jsonb(r)->>'cancellation_basis', to_jsonb(r)->>'basis') AS basis
                 FROM reconciliation_verification_requests r WHERE r.event_id=$1`, d.required("close-event/"+approvalID))
 			if len(rows) == 0 {
@@ -542,9 +552,15 @@ func (d *driver) runA145UnpaidBeforeT() {
 	aid := t.forcedClose("Close the missing unpaid order before the channel timeout.", unboundClose)
 	t.cancelled(aid, pins[t.channel+"_verify"], forcedReason, "not_found_unpaid")
 	t.step("Distinguish the operator approval from timeout inference", func() {
+		deadline := "o.last_create_at + make_interval(secs => $3)"
+		seconds := t.unpaidSecondsFromCreation()
+		if t.timing.abi == 4 {
+			deadline = "o.upstream_pay_before + make_interval(secs => $3)"
+			seconds = t.timing.unpaidSeconds
+		}
 		row := oneFact(d.facts("payment", "unpaid_deadline", `SELECT o.last_create_at,a.approved_at,
-			o.last_create_at + make_interval(secs => $3) AS unpaid_deadline, a.approved_at < o.last_create_at + make_interval(secs => $3) AS before_timeout
-			FROM payment_orders o JOIN payment_admin_requests a ON a.id=o.forced_close_request_id WHERE o.id=$1 AND a.id=$2`, t.order, aid, float64(t.unpaidSecondsFromCreation())), "unpaid deadline")
+			`+deadline+` AS unpaid_deadline, a.approved_at < `+deadline+` AS before_timeout
+			FROM payment_orders o JOIN payment_admin_requests a ON a.id=o.forced_close_request_id WHERE o.id=$1 AND a.id=$2`, t.order, aid, float64(seconds)), "unpaid deadline")
 		require(row["before_timeout"] == true, "approval occurred after the channel unpaid timeout")
 		rows := d.facts("payment", "inferred_close_intents", `SELECT id,occurred_at FROM payment_audit_logs WHERE target_type='order' AND target_id=$1
 			AND action='order.system_close_requested' AND changes#>>'{metadata,reason}'=$2`, t.order, a144Reason)
@@ -559,10 +575,13 @@ func (d *driver) runA145LatePayment() {
 	t.step("Check the instruction deadline", func() { t.tooEarly() })
 	t.backdateInstruction()
 	aid := t.forcedClose("Close the unpaid order with a known upstream binding.", boundClose)
-	t.step("Make the simulator report the bound order closed", func() {
-		fields := object{"query_addtime_backdate_seconds": t.unpaidSecondsFromCreation() + 120}
+	t.step(t.waitLabel("Make the simulator report the bound order closed", "Wait for the bound order unpaid deadline"), func() {
+		fields := unpaidSimulatorFields(t.unpaidSecondsFromCreation())
 		t.setScenario(fields)
 		d.evidence("simulator_scenario", fields)
+		if t.timing.abi == 4 {
+			t.waitUntil(t.timing.unpaidAt().Add(2 * time.Minute))
+		}
 	})
 	cancelled := t.cancelled(aid, pins[t.channel+"_verify"], forcedReason+"_bound", "closed_unpaid")
 	t.completeLatePayment(cancelled, aid)
@@ -649,7 +668,7 @@ func (d *driver) runA145Refusals() {
 	})
 	t.step("Pay the order while the approval is pending", t.payA145Cashier)
 	t.step("Refuse the first approver after payment evidence", func() {
-		d.waitFor("payment owner to report payment", 2*time.Minute, func() bool {
+		d.waitFor("payment owner to report payment", t.afterWaitLimit(2*time.Minute), func() bool {
 			v := t.view()
 			blockers, _ := v["blockers"].([]any)
 			if slices.Contains(blockers, any("payment_reported")) {

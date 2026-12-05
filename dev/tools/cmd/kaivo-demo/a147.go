@@ -338,7 +338,7 @@ func (r paidDispute) raceBeforeResume(ruling string) {
 	d := r.d
 	configured := d.env("reconciliation")[lateWindowEnv]
 	timing, _ := r.awaitFirstUnpaid(configured, 2*time.Minute)
-	r.d.waitFor("signed cancellation for the approved return", max(2*time.Minute, timing.observationTimeout()), func() bool {
+	r.d.waitFor("signed cancellation for the approved return", r.afterWaitLimit(max(2*time.Minute, timing.observationTimeout())), func() bool {
 		rows := d.facts("reconciliation", "signed_cancellation", `SELECT a.authorization_id,a.issued_at,o.sequence FROM reconciliation_authorizations a
 			JOIN reconciliation_outbox o ON o.event_id=a.authorization_id WHERE a.order_id=$1 AND a.ruling_id=$2
 			AND a.control_version=$3 AND a.event_type='TradeCancellationAuthorized' AND o.stream='reconciliation.matches' AND o.signature IS NOT NULL`, r.order, ruling, r.version)
@@ -377,7 +377,8 @@ func (r paidDispute) noRulingReport(ruling string) {
 
 func (d *driver) runDisputePaidRace() {
 	r := d.openUnpaidDispute()
-	r.step("Backdate the unpaid simulator order", r.backdateUnpaid)
+	r.readEPayOrderTiming()
+	r.step(r.waitLabel("Backdate the unpaid simulator order", "Wait for the unpaid simulator order"), r.backdateUnpaid)
 	s := r.step("Pause matches until the authorized return fences payment", func() {
 		d.withPausedMatches(func() {
 			ruling := r.approveRuling(returnToSeller, r.version)
@@ -387,7 +388,7 @@ func (d *driver) runDisputePaidRace() {
 	ruling := str(s.Evidence, "approval_id")
 	cancelled := r.step("Check cancellation and the linked late payment", func() {
 		deadline := ledgerTime(normalized(s.Evidence), "authorization_expires_at")
-		r.d.waitFor("ledger cancellation before the signed authorization expires", 2*time.Minute, func() bool {
+		r.d.waitFor("ledger cancellation before the signed authorization expires", r.afterWaitLimit(2*time.Minute), func() bool {
 			h := d.ledgerTrade(r.order)
 			if h["status"] == "CANCELLED" {
 				require(h["paid_verified_at"] == nil && units(h, "held_usdt_micro") == 0, "cancelled escrow retained a payment or hold")

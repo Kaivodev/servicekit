@@ -118,6 +118,7 @@ type driver struct {
 	root, repo, dir, scope string
 	rerunTag               string
 	marketRefreshed        time.Time
+	merchantLoginAt        time.Time
 	selection              string
 	validity               time.Duration
 	origins                portalOrigins

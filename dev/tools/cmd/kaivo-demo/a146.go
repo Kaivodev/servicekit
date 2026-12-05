@@ -73,7 +73,8 @@ func (d *driver) runDisputeReturn() {
 	dispute := d.required("dispute/" + t.order)
 	t.archiveCancellationWork(false)
 	t.refuseDisputeRuling(dispute, "release_to_original_recipient")
-	t.step("Backdate the unpaid simulator order", t.backdateUnpaid)
+	t.readEPayOrderTiming()
+	t.step(t.waitLabel("Backdate the unpaid simulator order", "Wait for the unpaid simulator order"), t.backdateUnpaid)
 	approved := t.step("Approve return to the original seller", func() {
 		m := d.browser("risk").approve("return-to-seller", "payment", "/disputes/"+dispute+"/rulings", "/dispute-rulings",
 			object{"expected_control_version": num(d.ledgerTrade(t.order), "control_version"), "outcome": returnToSeller, "reason": "Return the unpaid order escrow to the original seller."})

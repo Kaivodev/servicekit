@@ -212,7 +212,7 @@ func (d *driver) runA144NotFound() {
 	t.backdateA144Create()
 	intent := t.step("核对系统关单意图", func() {
 		// Allow a complete normal polling interval if the worker was already leased.
-		d.waitFor("the system's intent to close the missing order", 11*time.Minute, func() bool {
+		d.waitFor("the system's intent to close the missing order", t.afterWaitLimit(11*time.Minute), func() bool {
 			rows := d.facts("payment", "系统关单审计", `SELECT id,action,occurred_at,changes->'metadata' AS metadata
 				FROM payment_audit_logs WHERE target_type='order' AND target_id=$1 AND action='order.system_close_requested'
 				AND changes#>>'{metadata,reason}'=$2`, t.order, a144Reason)
@@ -227,7 +227,7 @@ func (d *driver) runA144NotFound() {
 	})
 	request := t.step("核对缺单取消核验请求", func() {
 		var rows []object
-		d.waitFor("the cancellation verification request", 2*time.Minute, func() bool {
+		d.waitFor("the cancellation verification request", t.afterWaitLimit(2*time.Minute), func() bool {
 			rows = d.rows("payment", "payment_outbox", `SELECT event_id,sequence,cancellation_version,encode(payload,'hex') AS payload
 				FROM payment_outbox WHERE order_id=$1 AND event_type='OrderCancellationVerificationRequested' AND schema_version=1 AND sequence IS NOT NULL`, t.order)
 			return len(rows) > 0
@@ -257,9 +257,10 @@ func (d *driver) runA144NotFound() {
 	})
 }
 
-func (t tradeRun) backdateA144Create() {
+func (t *tradeRun) backdateA144Create() {
+	t.readEPayOrderTiming()
 	d := t.d
-	t.step("开发属主回拨最后建单时间", func() {
+	t.step(t.waitLabel("开发属主回拨最后建单时间", "Wait for the missing order unpaid deadline"), func() {
 		timeout := t.unpaidSecondsFromCreation()
 		seconds := timeout + 120
 		t.backdateCreate(seconds, "回拨审计")
@@ -267,7 +268,16 @@ func (t tradeRun) backdateA144Create() {
 	})
 }
 
-func (t tradeRun) backdateCreate(seconds int64, source string) {
+func (t *tradeRun) backdateCreate(seconds int64, source string) {
+	t.readEPayOrderTiming()
+	if t.timing.abi == 4 {
+		at := t.timing.created.Add(time.Duration(seconds) * time.Second)
+		if floor := t.timing.unpaidAt(); at.Before(floor) {
+			at = floor
+		}
+		t.waitUntil(at)
+		return
+	}
 	d := t.d
 	read := func() []object {
 		return d.facts("payment", source, `SELECT id,actor_id,action,occurred_at,changes->'metadata' AS metadata FROM payment_audit_logs
@@ -301,7 +311,7 @@ func (t tradeRun) cancellationEvidence(verifyPlugin string, version int64, reaso
 	d := t.d
 	step := t.step(label, func() {
 		var authorizations []object
-		d.waitFor("cancellation authorization with the missing-order reason", 2*time.Minute, func() bool {
+		d.waitFor("cancellation authorization with the missing-order reason", t.afterWaitLimit(2*time.Minute), func() bool {
 			authorizations = d.facts("reconciliation", "取消授权与审计", `SELECT r.authorization_id,r.event_type,r.control_version,r.issued_at,a.action,a.reason_code,
 				convert_from(r.evidence_material,'UTF8')::jsonb#>>'{Review,Evidence,Cancellation,First,ID}' AS first_id,
 				convert_from(r.evidence_material,'UTF8')::jsonb#>>'{Review,Evidence,Cancellation,Second,ID}' AS second_id

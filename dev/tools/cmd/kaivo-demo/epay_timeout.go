@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -142,5 +143,114 @@ func (d *driver) prepareEPayTimeout(variant string) epayTimeout {
 }
 
 func (t tradeRun) unpaidSecondsFromCreation() int64 {
-	return t.d.setupTimeout(t.channel).secondsFromCreation()
+	setup := t.d.setupTimeout(t.channel)
+	if t.timing.abi == 4 {
+		return t.timing.unpaidSeconds + setup.TTLSeconds
+	}
+	return setup.secondsFromCreation()
+}
+
+// Use the same historical channel revision and published manifest as payment's
+// dispatch. The account may have switched ABI since this order was created.
+type epayOrderTiming struct {
+	abi                int64
+	created, payBefore time.Time
+	unpaidSeconds      int64
+}
+
+func (t *tradeRun) readEPayOrderTiming() {
+	if t.timing.abi != 0 {
+		return
+	}
+	row := oneFact(t.d.rows("payment", "EPay order timing", `SELECT
+		(convert_from(decode(p.data->>'manifest_json','base64'),'UTF8')::jsonb->>'abi_version')::int AS abi,
+		(convert_from(decode(c.data->>'config_json','base64'),'UTF8')::jsonb->>'unpaid_timeout_seconds')::bigint AS unpaid_seconds,
+		to_jsonb(o)->>'upstream_created_at' AS created_at, to_jsonb(o)->>'upstream_pay_before' AS pay_before
+		FROM payment_orders o
+		JOIN payment_configuration_versions c ON c.scope='channel/' || o.channel_account_id::text AND c.control_version=o.routing_control_version
+		JOIN payment_configuration_versions p ON p.kind='plugin' AND p.version_id=c.plugin_version_id AND p.version_id::text=o.data#>>'{snapshot,plugin_version}'
+		WHERE o.id=$1`, t.order), "order's EPay binding")
+	abi := num(row, "abi")
+	require(abi == 3 || abi == 4, "unsupported order plugin ABI")
+	if abi == 3 {
+		t.timing.abi = abi
+		return
+	}
+	created, before := timestamp(row, "created_at"), timestamp(row, "pay_before")
+	seconds := num(row, "unpaid_seconds")
+	require(before.After(created) && seconds >= 3600 && seconds <= 2592000, "invalid ABI v4 unpaid order timing")
+	t.timing = epayOrderTiming{abi: abi, created: created, payBefore: before, unpaidSeconds: seconds}
+}
+
+func (o epayOrderTiming) unpaidAt() time.Time {
+	return o.payBefore.Add(time.Duration(o.unpaidSeconds) * time.Second)
+}
+
+const epayPollAllowance = 20 * time.Minute
+
+func (t tradeRun) waitLabel(original, real string) string {
+	if t.timing.abi == 4 {
+		return real
+	}
+	return original
+}
+
+func (t tradeRun) afterWaitLimit(original time.Duration) time.Duration {
+	if t.timing.abi == 4 {
+		return max(original, epayPollAllowance)
+	}
+	return original
+}
+
+// A verification that payment requests while the simulator query is held
+// faulty fails, and reconciliation verifies again only on a later payment poll
+// (about 20 minutes on the native stack). On ABI v4 the first independent
+// observation therefore gets one more poll allowance.
+func (t tradeRun) firstUnpaidLimit(original time.Duration) time.Duration {
+	if t.timing.abi == 4 {
+		return t.afterWaitLimit(original) + epayPollAllowance
+	}
+	return original
+}
+
+func (t tradeRun) reportWait(threshold time.Time) {
+	start := time.Now().UTC()
+	pollFrom := threshold
+	if start.After(pollFrom) {
+		pollFrom = start
+	}
+	t.d.evidence("real_time_wait", object{"start": start, "threshold": threshold, "deadline": pollFrom.Add(epayPollAllowance),
+		"upstream_created_at": t.timing.created, "pay_before": t.timing.payBefore, "unpaid_timeout_seconds": t.timing.unpaidSeconds})
+	t.d.report()
+}
+
+// Portal sessions expire while idle. After a long real-time wait, forget the
+// recorded session deadlines so the next portal call signs in again.
+const sessionIdleRisk = 10 * time.Minute
+
+func (d *driver) sleepUntil(at time.Time) {
+	if remaining := time.Until(at); remaining > 0 {
+		d.sleep(remaining)
+		if remaining >= sessionIdleRisk {
+			d.forgetSessions()
+		}
+	}
+}
+
+func (d *driver) forgetSessions() {
+	changed := false
+	for k := range d.data {
+		if strings.HasPrefix(k, "session-until/") {
+			delete(d.data, k)
+			changed = true
+		}
+	}
+	if changed {
+		d.save()
+	}
+}
+
+func (t tradeRun) waitUntil(threshold time.Time) {
+	t.reportWait(threshold)
+	t.d.sleepUntil(threshold)
 }

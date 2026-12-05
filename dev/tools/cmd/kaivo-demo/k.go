@@ -101,7 +101,7 @@ func (t tradeRun) archiveCancellationWork(waitForRequest bool) {
 	d := t.d
 	d.step("Archive the order work before cancellation authorization", func() {
 		if waitForRequest {
-			d.waitFor("payment to request cancellation verification", 30*time.Second, func() bool {
+			d.waitFor("payment to request cancellation verification", t.afterWaitLimit(30*time.Second), func() bool {
 				rows := d.facts("payment", "cancellation_request", `SELECT id,cancellation_version FROM payment_orders
 					WHERE id=$1 AND cancellation_version>0`, t.order)
 				return len(rows) == 1
