@@ -331,8 +331,8 @@ func TestBootstrapAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkRoutes(decoded[[]map[string]any](t, string(portal)), 223)
-	checkRoutes(decoded[[]map[string]any](t, raw(t, c, iamInputs, "routes.json")), 235)
+	checkRoutes(decoded[[]map[string]any](t, string(portal)), 232)
+	checkRoutes(decoded[[]map[string]any](t, raw(t, c, iamInputs, "routes.json")), 244)
 	calls, err := os.ReadFile(os.Getenv("SEED_TEST_CALLS"))
 	if err != nil || !slices.Equal(strings.Fields(string(calls)), []string{business, ledger, recon, sim}) {
 		t.Fatal("wrong kubectl namespaces")

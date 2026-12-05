@@ -147,17 +147,27 @@ class Configuration(unittest.TestCase):
         by_key = {(r["method"], r["path"]): r for r in routes}
         self.assertEqual(len(by_key), len(routes))
         bot = [r for r in routes if r["path"].startswith("/bot/")]
-        self.assertEqual(len(bot), 21)
+        self.assertEqual(len(bot), 28)
         for method, path, permission, owner in (
             ("GET", "/api/v1/platform/archived-work", "payment.work.read", "payment"),
             ("POST", "/api/v1/platform/archived-work/:kind/:object_id/requeue", "payment.work.requeue", "payment"),
             ("GET", "/bot/statements", "ledger.statement.read", "ledger"),
             ("GET", "/bot/statements/:date", "ledger.statement.read", "ledger"),
+            ("GET", "/api/v1/platform/settlement/control", "settlement.control.read", "settlement"),
+            ("POST", "/api/v1/platform/settlement/control/freeze", "settlement.control.freeze", "settlement"),
+            ("GET", "/bot/addresses", "settlement.address.read", "settlement"),
+            ("POST", "/bot/addresses", "settlement.address.manage", "settlement"),
+            ("POST", "/bot/addresses/:id/revoke", "settlement.address.manage", "settlement"),
+            ("GET", "/bot/withdrawal-quote", "settlement.withdrawal.create", "settlement"),
+            ("POST", "/bot/withdrawals", "settlement.withdrawal.create", "settlement"),
+            ("GET", "/bot/withdrawals", "settlement.withdrawal.read", "settlement"),
+            ("GET", "/bot/withdrawals/:id", "settlement.withdrawal.read", "settlement"),
         ):
             self.assertEqual(by_key[method, path], dict(method=method, path=path, permission=permission, audiences=[owner]))
         contract = cfg.WORKSPACE / "backend/docs/examples/telegram-routes.json"
         if contract.exists():
-            self.assertEqual(bot, json.loads(contract.read_text()))
+            legacy = [r for r in bot if r["audiences"] != ["settlement"]]
+            self.assertIn(json.loads(contract.read_text()), (legacy, bot))
         upstream = [r for r in routes if r["path"].startswith("/upstream-bot/")]
         self.assertEqual(len(upstream), 12)
         contract = contract.with_name("telegram-upstream-routes.json")
@@ -334,7 +344,8 @@ class Configuration(unittest.TestCase):
 
     def test_default_prepared_env_files(self):
         # The digests cover every filename and byte, including key order, except
-        # the settings added for the second bot and seller notices (A149).
+        # the settings added for the second bot and seller notices (A149) and
+        # for settlement withdrawals, which test_profiles pins by value.
         # Fix the volatile env inputs and substitute the temporary state path.
         for compose, expected in (
             (False, "56b32affe628ae8ccee42577edd51cd2b88a5bbcbeb830d5f1be0a6c3de58763"),
@@ -345,6 +356,7 @@ class Configuration(unittest.TestCase):
                  patch.object(cfg, "ensure_report_key"), patch("verify.verify"), \
                  patch.object(cfg.uuid, "uuid4", return_value=uuid.UUID(int=1)), \
                  patch.object(cfg.secrets, "token_hex", return_value="test-password"), \
+                 patch.object(cfg, "new_provider_key", return_value=f"{1:064x}"), \
                  patch.object(cfg.secrets, "token_urlsafe", return_value="test-token"), \
                  patch.object(cfg.secrets, "token_bytes", side_effect=bytes), patch.object(cfg, "datetime") as clock:
                 root = Path(tmp) / "state"
@@ -359,11 +371,19 @@ class Configuration(unittest.TestCase):
                             "redis://queue:6379", compose)
                 digest = hashlib.sha256()
                 for path in sorted((root / "env").iterdir()):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                     original = b"".join(line for line in path.read_bytes().splitlines(keepends=True)
                                         if not line.startswith((b"AIPAY_TELEGRAM_MANAGED=", b"AIPAY_TELEGRAM_WEBHOOK_BASE_URL=",
                                                                 b"AIPAY_TELEGRAM_LOCAL_KEY_FILE=", b"AIPAY_TELEGRAM_APPROVAL_ENVIRONMENT=",
                                                                 b"AIPAY_BACKEND_APPROVAL_", b"AIPAY_TELEGRAM_UPSTREAM_", b"AIPAY_PAYMENT_SELLER_NOTICES_ENABLED=",
-                                                                b"AIPAY_PAYMENT_SELLER_LOW_INVENTORY_NOTICE_INTERVAL=")))
+                                                                b"AIPAY_PAYMENT_SELLER_LOW_INVENTORY_NOTICE_INTERVAL=",
+                                                                b"AIPAY_SETTLEMENT_",
+                                                                b"AIPAY_RECONCILIATION_ATTESTATION_WALLET_REGISTRY_VERSION=")))
+                    if path.name == "settlement.env":
+                        # The withdrawal event stream added two readers to the peer list.
+                        widened = b"AIPAY_RPC_ALLOWED_PEERS=settlement,probe,backend,ledger,reconciliation\n"
+                        self.assertEqual(original.count(widened), 1)
+                        original = original.replace(widened, b"AIPAY_RPC_ALLOWED_PEERS=settlement,probe,backend\n")
                     digest.update(path.name.encode() + b"\0" + original.replace(os.fsencode(root), b"STATE") + b"\0")
                 self.assertEqual(digest.hexdigest(), expected)
 
@@ -555,6 +575,7 @@ else:
                 self.assertEqual(error.exception.code, 2)
 
     def test_profiles(self):
+        provider_keys = set()
         for compose, cert_days in ((False, None), (True, ""), (False, "30"), (True, "30")):
             with self.subTest(compose=compose, cert_days=cert_days), tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
                 platform, seller = ("https://admin.demo.test", "https://portal.demo.test") if cert_days == "30" else (
@@ -600,8 +621,10 @@ else:
                     self.assertIn("AIPAY_LOG_OUTPUT=file", files[root / "env/devchain.env"])
                 else:
                     self.assertNotIn(root / "env/devcollection.env", files)
-                for name in ("notifier", "collection", "iam", "payment", "reconciliation", *cfg.GATEWAYS):
+                for name in ("notifier", "collection", "iam", "payment", "ledger", "reconciliation", "settlement", *cfg.GATEWAYS):
                     self.assertIn(name, cert_calls[0][cert_calls[0].index("--services") + 1].split(","))
+                signers = cert_calls[0][cert_calls[0].index("--signing-services") + 1].split(",")
+                self.assertCountEqual(signers, ("iam", "ledger", "payment", "reconciliation", "settlement", "collection"))
                 envs = {name: dict(line.split("=", 1) for line in files[root / "env" / (name + ".env")].splitlines())
                         for name in cfg.SERVICES}
                 self.assertTrue(all(env["AIPAY_LOG_OUTPUT"] == "file" for env in envs.values()))
@@ -617,6 +640,34 @@ else:
                     self.assertEqual(env[f"AIPAY_{prefix}_RP_ID"], platform.removeprefix("https://"))
                     self.assertEqual(env[f"AIPAY_{prefix}_ORIGINS"], platform)
                 self.assert_demo_settings(envs, root, compose)
+                settlement = envs["settlement"]
+                self.assertEqual(settlement["AIPAY_RPC_ALLOWED_PEERS"], "settlement,probe,backend,ledger,reconciliation")
+                settings = {k.removeprefix("AIPAY_SETTLEMENT_"): v for k, v in settlement.items()
+                            if k.startswith("AIPAY_SETTLEMENT_")}
+                key = settings.pop("TEST_PROVIDER_KEY")
+                self.assertTrue(len(key) == 64 and all(c in "0123456789abcdef" for c in key))
+                self.assertTrue(0 < int(key, 16) < cfg.SECP256K1_ORDER)
+                self.assertTrue(key not in provider_keys)
+                provider_keys.add(key)
+                public = Path("/run/kaivo/public") if compose else root / "certs/public"
+                self.assertEqual(settings, {
+                    "LEDGER_ADDRESS": "ledger:9102" if compose else "127.0.0.1:9102",
+                    "RECONCILIATION_ADDRESS": "upstream-sim:9104" if compose else "127.0.0.1:9104",
+                    "IAM_ADDRESS": "iam:9101" if compose else "127.0.0.1:9101",
+                    "IAM_EVENT_KEYS_FILE": settlement["AIPAY_IAM_ASSERTION_KEYS_FILE"],
+                    "ATTESTATION_KEYS_FILE": str(public / "reconciliation.jwks"),
+                    "CHECKPOINT_KEYS_FILE": str(public / "ledger.jwks"),
+                    "PROVIDER": "test", "CHAIN_ID": "31337",
+                    "CHAIN_RPC_URL": "http://devchain:8545" if compose else "http://127.0.0.1:8545",
+                    "TOKEN_CONTRACT": fixture.CONTRACT, "PLATFORM_ADDRESSES": fixture.CONTRACT,
+                    "FEE_VERSION": "fee-dev-v1", "FEE_USDT": "1000000", "MIN_USDT": "1000000", "MAX_USDT": "1000000000",
+                    "POLICY_VERSION": "policy-dev-v1", "WALLET_REGISTRY_VERSION": "wallet-dev-v1", "SCREENING_MODE": "disabled",
+                    "ATTESTATION_POLICY_VERSION": "reconciliation-attestation-v1", "COOLING": "30s", "CONFIRMATIONS": "2",
+                    "RECONCILIATION_EVENT_KEYS_FILE": str(public / "reconciliation.jwks"),
+                })
+                self.assertEqual(envs["reconciliation"]["AIPAY_RECONCILIATION_ATTESTATION_WALLET_REGISTRY_VERSION"],
+                                 settlement["AIPAY_SETTLEMENT_WALLET_REGISTRY_VERSION"])
+                self.assertFalse(any(k.startswith("AIPAY_SETTLEMENT_") for k in envs["backend"]))
                 issuer = files[root / "env/iam-sellers.env"]
                 owner = files[root / "env/iam-migrate.env"].removeprefix("AIPAY_DATABASE_URL=")
                 self.assertEqual(issuer, "AIPAY_IAM_SELLERS_DATABASE_URL=" + owner)
@@ -951,6 +1002,204 @@ else:
             cfg.redis_db("redis://host/0?db=0", 5)
 
 
+class Withdrawals(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "env").mkdir()
+        self.path = self.root / "env/settlement.env"
+        self.original = {"AIPAY_RPC_ALLOWED_PEERS": "settlement,probe,backend", "AIPAY_IAM_ASSERTION_KEYS_FILE": "iam.jwks",
+                         "AIPAY_SETTLEMENT_FEE_VERSION": "custom", "OTHER": "keep=original"}
+        cfg.save_env(self.path, self.original, mode=0o640)
+        self.table = self.root / "inputs/iam/routes.json"
+        self.table.parent.mkdir(parents=True)
+        self.old_routes = [r for r in cfg.routes() if r["audiences"] != ["settlement"]]
+        cfg.dump(self.table, self.old_routes, mode=0o640)
+        self.marker = self.root / "withdrawals.enabled"
+
+    def test_provider_key_rejects_invalid_scalars(self):
+        candidates = [k.to_bytes(32, "big") for k in (0, cfg.SECP256K1_ORDER, 2**256 - 1, cfg.SECP256K1_ORDER - 1)]
+        with patch.object(cfg.secrets, "token_bytes", side_effect=candidates) as draw:
+            self.assertTrue(cfg.new_provider_key() == candidates[-1].hex())
+            self.assertEqual([c.args for c in draw.call_args_list], [(32,)] * 4)
+
+    def test_upgrade_preserves_existing_configuration(self):
+        cfg.upgrade_settlement(self.root)
+        values = cfg.read_env(self.path)
+        self.assertTrue(self.original.items() <= values.items())
+        expected = cfg.settlement_settings(False, self.root / "certs/public", "iam.jwks", values["AIPAY_SETTLEMENT_TEST_PROVIDER_KEY"])
+        self.assertEqual(values.keys(), self.original.keys() | {"AIPAY_" + k for k in expected})
+        self.assertEqual(values["AIPAY_SETTLEMENT_IAM_EVENT_KEYS_FILE"], "iam.jwks")
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.table.stat().st_mode & 0o777, 0o640)
+        rules = json.loads(self.table.read_bytes())
+        self.assertEqual(rules[:len(self.old_routes)], self.old_routes)
+        self.assertCountEqual(rules, cfg.routes())
+        with patch.object(cfg, "write", side_effect=AssertionError("unexpected write")), \
+             patch.object(cfg, "new_provider_key", side_effect=AssertionError("unexpected key rotation")):
+            cfg.upgrade_settlement(self.root)
+        # An empty provider key is replaced once; a set key never is.
+        cfg.save_env(self.path, values | {"AIPAY_SETTLEMENT_TEST_PROVIDER_KEY": ""}, mode=0o640)
+        cfg.upgrade_settlement(self.root)
+        replaced = cfg.read_env(self.path)["AIPAY_SETTLEMENT_TEST_PROVIDER_KEY"]
+        self.assertTrue(len(replaced) == 64 and replaced != values["AIPAY_SETTLEMENT_TEST_PROVIDER_KEY"])
+        cfg.save_env(self.path, values, mode=0o640)
+        # A refusal happens before any file changes.
+        before = (self.path.read_bytes(), self.table.read_bytes())
+        missing = {k: v for k, v in values.items() if k != "AIPAY_IAM_ASSERTION_KEYS_FILE"}
+        cfg.save_env(self.path, missing, mode=0o640)
+        cfg.dump(self.table, self.old_routes, mode=0o640)
+        with self.assertRaisesRegex(ValueError, "IAM assertion keys"):
+            cfg.upgrade_settlement(self.root)
+        self.assertEqual(json.loads(self.table.read_bytes()), self.old_routes)
+        self.path.write_bytes(before[0])
+        self.table.write_bytes(before[1])
+        # A partial upgrade already has a provider key and a customized fee.
+        values.pop("AIPAY_SETTLEMENT_CHAIN_ID")
+        cfg.save_env(self.path, values, mode=0o640)
+        with patch.object(cfg, "new_provider_key", side_effect=AssertionError("unexpected key rotation")):
+            cfg.upgrade_settlement(self.root)
+        self.assertTrue(cfg.read_env(self.path) == values | {"AIPAY_SETTLEMENT_CHAIN_ID": "31337"})
+
+    def test_upgrade_names_one_wallet_registry(self):
+        issuer = self.root / "env/reconciliation.env"
+        key = "AIPAY_RECONCILIATION_ATTESTATION_WALLET_REGISTRY_VERSION"
+        cfg.save_env(self.path, self.original | {"AIPAY_SETTLEMENT_WALLET_REGISTRY_VERSION": "wallets-custom"}, mode=0o640)
+        cfg.save_env(issuer, {"OTHER": "keep"}, mode=0o640)
+        cfg.upgrade_settlement(self.root)
+        self.assertEqual(cfg.read_env(issuer), {"OTHER": "keep", key: "wallets-custom"})
+        self.assertEqual(issuer.stat().st_mode & 0o777, 0o640)
+        # An issuer that already names a registry is left alone.
+        cfg.save_env(issuer, {key: "operator-choice"}, mode=0o640)
+        with patch.object(cfg, "write", side_effect=AssertionError("unexpected write")):
+            cfg.upgrade_settlement(self.root)
+        issuer.unlink()
+        issuer.symlink_to(self.path)
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            cfg.upgrade_settlement(self.root)
+
+    def test_upgrade_refuses_symlink(self):
+        target = self.root / "original"
+        self.path.rename(target)
+        self.path.symlink_to(target)
+        with patch.object(processes, "request", return_value=None), self.assertRaisesRegex(ValueError, "regular file"):
+            processes.withdrawals(self.root, True)
+        self.assertTrue(cfg.read_env(target) == self.original)
+        self.assertFalse(self.marker.exists())
+
+    def test_services_and_backend_overlay(self):
+        backend = self.root / "env/backend.env"
+        cfg.save_env(backend, {})
+        gateways = ("upstream-gateway-trade", "upstream-gateway-verification")
+        workloads = ("iam", "ledger", "payment", "notifier", "reconciliation", "settlement", "upstream-sim", "cashier", "backend")
+        overlay = {"AIPAY_SETTLEMENT_GRPC_ADDR": "127.0.0.1:9103", "AIPAY_SETTLEMENT_SERVER_NAME": "settlement"}
+        for plaintext in (False, True):
+            for withdrawals in (False, True):
+                for deposits in (False, True):
+                    with self.subTest(plaintext=plaintext, withdrawals=withdrawals, deposits=deposits):
+                        for enabled, file in ((plaintext, "transport.plaintext"), (withdrawals, "withdrawals.enabled"),
+                                              (deposits, "deposits.enabled")):
+                            if enabled:
+                                (self.root / file).touch()
+                            else:
+                                (self.root / file).unlink(missing_ok=True)
+                        if plaintext and deposits:
+                            with self.assertRaisesRegex(ValueError, "devcollection requires mTLS"):
+                                processes.services(self.root)
+                            continue
+                        expected = ("devtoken",) if plaintext else ()
+                        if deposits or withdrawals:
+                            expected += ("devchain",)
+                        if deposits:
+                            expected += ("devcollection",)
+                        expected += gateways + tuple(s for s in workloads if s != "settlement" or withdrawals or not plaintext)
+                        self.assertEqual(processes.services(self.root), expected)
+                        backend_env = processes.service_env(self.root, "backend")
+                        self.assertEqual({k: backend_env[k] for k in overlay if k in backend_env}, overlay if withdrawals else {})
+                        self.assertFalse(cfg.read_env(backend).keys() & overlay.keys())
+                        env = processes.service_env(self.root, "settlement")
+                        self.assertEqual(env["AIPAY_RPC_ALLOWED_PEERS"], self.original["AIPAY_RPC_ALLOWED_PEERS"] +
+                                         (",ledger,reconciliation" if withdrawals else ""))
+
+    def test_custom_settlement_peer_policy(self):
+        self.marker.touch()
+        cfg.save_env(self.path, self.original | {"AIPAY_RPC_ALLOWED_PEERS": "settlement,backend,ledger"})
+        self.assertEqual(processes.service_env(self.root, "settlement")["AIPAY_RPC_ALLOWED_PEERS"], "settlement,backend,ledger")
+
+    def test_withdrawals_off_masks_preconfigured_backend_client(self):
+        backend = self.root / "env/backend.env"
+        saved = {"AIPAY_SETTLEMENT_GRPC_ADDR": "localhost:9103", "AIPAY_SETTLEMENT_SERVER_NAME": "settlement"}
+        cfg.save_env(backend, saved)
+        self.assertTrue(processes.service_env(self.root, "backend").keys().isdisjoint(saved))
+        self.assertTrue(cfg.read_env(backend) == saved)
+
+    def test_mode_changes_require_all_processes_stopped(self):
+        for running in (*cfg.SERVICES, *cfg.GATEWAYS, *cfg.DEPOSIT_SERVICES, *telemetry.PROCESSES, "devtoken", "queue-redis", "ledger-reader"):
+            for enabled in (True, False):
+                if not enabled:
+                    self.marker.touch()
+                with self.subTest(running=running, enabled=enabled), \
+                     patch.object(processes, "request", side_effect=lambda n, a: n == running and a == "pid"), \
+                     self.assertRaisesRegex(ValueError, "run down before changing"):
+                    processes.withdrawals(self.root, enabled)
+                self.assertEqual(self.marker.exists(), not enabled)
+                self.marker.unlink(missing_ok=True)
+        self.assertTrue(cfg.read_env(self.path) == self.original)
+        self.assertFalse((self.root / "env/devchain.env").exists())
+
+    def test_mode_changes_share_devchain_with_deposits(self):
+        root = self.root
+        (root / "prepared").touch()
+        (root / "env/devcollection.env").touch()
+        cwd = Path.cwd()
+        self.addCleanup(os.chdir, cwd)
+        with patch.object(stack, "ROOT", root), patch("os.umask"), patch.object(processes, "request", return_value=None), \
+             patch.object(stack, "request", return_value=None), patch("builtins.print") as output:
+            def toggle(mode):
+                output.reset_mock()
+                with patch.object(sys, "argv", ["stack.py", "withdrawals-" + mode]):
+                    stack.main()
+                output.assert_called_once_with("Withdrawals enabled" if mode == "on" else "Withdrawals disabled")
+
+            toggle("on")
+            self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
+            genesis = Path(processes.service_env(root, "devchain")["AIPAY_DEVCHAIN_DATASET"])
+            self.assertTrue((root / "logs/devchain").is_dir())
+            dataset = json.loads(genesis.read_bytes())
+            self.assertEqual((dataset["chain_id"], dataset["finalized"], dataset["receipts"]), (31337, 0, {}))
+            block, = dataset["blocks"]
+            self.assertEqual((block["number"], block["parentHash"], block["transactions"]), ("0x0", "0x" + "00" * 32, []))
+            # Preserve an operator's copy byte-for-byte, even across repeated enablement.
+            genesis.write_text(json.dumps(dataset, indent=2) + "\n")
+            for args in (["receipt", "add", "normal"], ["head"]):
+                with patch.object(sys, "argv", ["stack.py", *args]), patch("subprocess.run") as run, \
+                     self.assertRaisesRegex(ValueError, "enable the deposit phase first"):
+                    stack.main()
+                run.assert_not_called()
+            saved = [self.path, root / "env/devchain.env", genesis]
+            before = [p.read_bytes() for p in saved]
+            toggle("off")
+            self.assertFalse(self.marker.exists())
+            toggle("on")
+            self.assertTrue([p.read_bytes() for p in saved] == before)
+            stack.deposits(root, "019ab233-4567-7890-8123-456789abcdef", 2)
+            funded = root / "deposits/chain.json"
+            self.assertEqual(Path(processes.service_env(root, "devchain")["AIPAY_DEVCHAIN_DATASET"]), funded)
+            funded_bytes = funded.read_bytes()
+            toggle("off")
+            self.assertEqual(processes.services(root)[:2], ("devchain", "devcollection"))
+            self.assertEqual(processes.service_env(root, "devchain")["AIPAY_DEVCHAIN_FINALIZED"], "2")
+            genesis.unlink()
+            toggle("on")
+            self.assertTrue(genesis.is_file())
+            stack.deposits(root, None, None)
+            self.assertIn("devchain", processes.services(root))
+            self.assertNotIn("devcollection", processes.services(root))
+            self.assertEqual(Path(processes.service_env(root, "devchain")["AIPAY_DEVCHAIN_DATASET"]), funded)
+            self.assertTrue(funded.read_bytes() == funded_bytes)
+
+
 class Transport(unittest.TestCase):
     def test_switch_and_injection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -979,6 +1228,8 @@ class Transport(unittest.TestCase):
             expected_targets = {(c, t) for t, callers in cfg.PEERS.items() for c in callers.split(",")}
             expected_targets.update({("payment", "upstream-gateway-trade"), ("reconciliation", "upstream-gateway-verification")})
             targets = json.loads(processes.command(root, "devtoken")[-1])
+            self.assertCountEqual([c for c, ts in targets.items() if "settlement" in ts], ["backend", "ledger", "reconciliation"])
+            self.assertCountEqual(targets["settlement"], ["iam", "ledger", "reconciliation"])
             self.assertCountEqual(((c, t) for c, ts in targets.items() for t in ts), expected_targets)
             for name, caller in cfg.GATEWAYS.items():
                 self.assertLess(services.index(name), services.index(caller))

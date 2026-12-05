@@ -22,13 +22,29 @@ SERVICES = ("iam", "ledger", "payment", "notifier", "reconciliation", "settlemen
 OWNERS = tuple(s for s in SERVICES if s not in ("notifier", "upstream-sim", "cashier"))
 APP_ROLES = ("iam", "ledger", "payment", "reconciliation")
 DEPOSIT_SERVICES = ("devchain", "devcollection")
+DEVCHAIN_ID = 31337
+DEVCHAIN_TOKEN = "0x55d398326f99059fF775485246999027B3197955"
+SECP256K1_ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+# Settlement and the reconciliation attestation issuer must name the same wallet registry.
+WALLET_REGISTRY_VERSION = "wallet-dev-v1"
+SETTLEMENT_DEFAULTS = {
+    "SETTLEMENT_PROVIDER": "test",
+    "SETTLEMENT_FEE_VERSION": "fee-dev-v1", "SETTLEMENT_FEE_USDT": "1000000",
+    "SETTLEMENT_MIN_USDT": "1000000", "SETTLEMENT_MAX_USDT": "1000000000",
+    "SETTLEMENT_POLICY_VERSION": "policy-dev-v1", "SETTLEMENT_WALLET_REGISTRY_VERSION": WALLET_REGISTRY_VERSION,
+    # The issuer's code constant; the gate rejects attestations under another policy.
+    "SETTLEMENT_ATTESTATION_POLICY_VERSION": "reconciliation-attestation-v1",
+    # Development builds accept a short address cooling period; others require 24h.
+    "SETTLEMENT_COOLING": "30s", "SETTLEMENT_CONFIRMATIONS": "2",
+    "SETTLEMENT_SCREENING_MODE": "disabled",
+}
 PORTS = {"otelcol": 4317, "prometheus": 9090, "devchain": 8545, "devcollection": 9106, "iam": 9101, "ledger": 9102, "settlement": 9103, "reconciliation": 9104, "payment": 9105,
          "upstream-gateway-trade": 9107, "upstream-gateway-verification": 9108,
          "notifier": 9115, "upstream-sim": 9080, "cashier": 9443, "backend": 8080}
 CACHE_DB = {"backend": 0, "iam": 1, "ledger": 2, "settlement": 3, "reconciliation": 4, "payment": 5}
 PEERS = {"iam": "backend,payment,settlement", "ledger": "backend,payment,reconciliation,settlement",
          "payment": "backend,ledger,reconciliation,notifier", "reconciliation": "backend,ledger,settlement",
-         "settlement": "backend"}
+         "settlement": "backend,ledger,reconciliation"}
 TOKEN_ISSUER = "kaivo-native"
 GATEWAYS = {"upstream-gateway-trade": "payment", "upstream-gateway-verification": "reconciliation"}
 LEDGER_RATE_FILE_LIMIT = 64 << 10  # ledger/internal/fx/devfile.go
@@ -469,7 +485,7 @@ def native_deposit_inputs(root, admin, passwords):
     password = passwords.setdefault("COLLECTION_DEV_DB_PASSWORD", secrets.token_hex(24))
     cert = root / "certs/collection"
     save_env(root / "env/devcollection.env", {
-        "AIPAY_ENVIRONMENT": "development", "AIPAY_LOG_OUTPUT": "file", "AIPAY_DEVCOLLECTION_CHAIN_ID": "31337",
+        "AIPAY_ENVIRONMENT": "development", "AIPAY_LOG_OUTPUT": "file", "AIPAY_DEVCOLLECTION_CHAIN_ID": DEVCHAIN_ID,
         "AIPAY_DATABASE_URL": database_url(admin, "collection_dev", password, "collection_dev", prefix=""),
         "AIPAY_GRPC_ADDR": f"127.0.0.1:{PORTS['devcollection']}", "AIPAY_GRPC_SERVER_NAME": "collection",
         "AIPAY_RPC_ALLOWED_PEERS": "ledger,reconciliation", "AIPAY_TLS_TRUST_DOMAIN": "aipay.test",
@@ -478,8 +494,16 @@ def native_deposit_inputs(root, admin, passwords):
         "AIPAY_SIGNING_KEY_ID": "collection-dev", "AIPAY_SIGNING_KEY_FILE": cert / "signing.pem",
         "AIPAY_DEVCOLLECTION_JWKS_FILE": root / "certs/public/collection.jwks",
     })
-    save_env(root / "env/devchain.env", {"AIPAY_ENVIRONMENT": "development", "AIPAY_LOG_OUTPUT": "file",
-             "AIPAY_DEVCHAIN_DATASET": root / "deposits/chain.json"})
+    ensure_devchain_env(root)
+
+
+def ensure_devchain_env(root):
+    path = root / "env/devchain.env"
+    if path.is_symlink():
+        raise ValueError("devchain.env must be a regular file")
+    if not path.exists():
+        save_env(path, {"AIPAY_ENVIRONMENT": "development", "AIPAY_LOG_OUTPUT": "file",
+                        "AIPAY_DEVCHAIN_DATASET": root / "deposits/chain.json"})
 
 
 def deposit_settings(root, name):
@@ -504,6 +528,63 @@ def address(peer, compose):
         return f"127.0.0.1:{PORTS[peer]}"
     host = "upstream-sim" if peer in ("payment", "reconciliation") else peer
     return f"{host}:{PORTS[peer]}"
+
+
+def new_provider_key():
+    while True:
+        key = secrets.token_bytes(32)
+        if 0 < int.from_bytes(key, "big") < SECP256K1_ORDER:
+            return key.hex()
+
+
+def settlement_settings(compose, public, iam_keys, provider_key=None):
+    return SETTLEMENT_DEFAULTS | {
+        "SETTLEMENT_LEDGER_ADDRESS": address("ledger", compose),
+        "SETTLEMENT_RECONCILIATION_ADDRESS": address("reconciliation", compose),
+        "SETTLEMENT_IAM_ADDRESS": address("iam", compose),
+        "SETTLEMENT_IAM_EVENT_KEYS_FILE": iam_keys,
+        # Attestation issuance is not wired into the stack yet. Once it signs with a
+        # dedicated key, point ATTESTATION_KEYS_FILE at that key's public JWKS.
+        "SETTLEMENT_ATTESTATION_KEYS_FILE": public / "reconciliation.jwks",
+        "SETTLEMENT_RECONCILIATION_EVENT_KEYS_FILE": public / "reconciliation.jwks",
+        "SETTLEMENT_CHECKPOINT_KEYS_FILE": public / "ledger.jwks",
+        "SETTLEMENT_TEST_PROVIDER_KEY": new_provider_key() if provider_key is None else provider_key,
+        "SETTLEMENT_CHAIN_RPC_URL": "http://" + address("devchain", compose),
+        "SETTLEMENT_CHAIN_ID": DEVCHAIN_ID,
+        # The list must not be empty. The token contract stands in for platform
+        # wallets, which the development chain does not have.
+        "SETTLEMENT_TOKEN_CONTRACT": DEVCHAIN_TOKEN, "SETTLEMENT_PLATFORM_ADDRESSES": DEVCHAIN_TOKEN,
+    }
+
+
+def upgrade_settlement(root):
+    path = root / "env/settlement.env"
+    issuer = root / "env/reconciliation.env"
+    table = root / "inputs/iam/routes.json"
+    # Check every file before the first write, so a refusal leaves the stack as it was.
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("settlement.env must be a regular file")
+    if issuer.is_symlink():
+        raise ValueError("reconciliation.env must be a regular file")
+    if table.is_symlink() or not table.is_file():
+        raise ValueError("IAM routes must be a regular file")
+    previous = read_env(path)
+    if not previous.get("AIPAY_IAM_ASSERTION_KEYS_FILE"):
+        raise ValueError("settlement.env does not name the IAM assertion keys")
+    settings = settlement_settings(False, root / "certs/public", previous["AIPAY_IAM_ASSERTION_KEYS_FILE"],
+                                   previous.get("AIPAY_SETTLEMENT_TEST_PROVIDER_KEY") or None)
+    additions = {"AIPAY_" + k: v for k, v in settings.items() if "AIPAY_" + k not in previous}
+    if not previous.get("AIPAY_SETTLEMENT_TEST_PROVIDER_KEY"):
+        # An empty key would make the service pick a new wallet on every start.
+        additions["AIPAY_SETTLEMENT_TEST_PROVIDER_KEY"] = settings["SETTLEMENT_TEST_PROVIDER_KEY"]
+    upgrade_routes(root)
+    if additions:
+        save_env(path, previous | additions, mode=path.stat().st_mode & 0o777)
+    # The issuer reads the registry name settlement was given, not the current default.
+    registry = "AIPAY_RECONCILIATION_ATTESTATION_WALLET_REGISTRY_VERSION"
+    if issuer.is_file() and registry not in (values := read_env(issuer)):
+        save_env(issuer, values | {registry: (previous | additions)["AIPAY_SETTLEMENT_WALLET_REGISTRY_VERSION"]},
+                 mode=issuer.stat().st_mode & 0o777)
 
 
 def ensure_report_key(root, key=None):
@@ -657,6 +738,8 @@ def local_domain_pool(root, env):
 
 def upgrade_routes(root):
     table = root / "inputs/iam/routes.json"
+    if table.is_symlink():
+        raise ValueError("IAM routes must be a regular file")
     current = json.loads(table.read_text())
     by_path = {(r["method"], r["path"]): r for r in current}
     for rule in routes():
@@ -665,7 +748,7 @@ def upgrade_routes(root):
             raise ValueError("conflicting IAM route: " + " ".join(key))
         by_path[key] = rule
     if list(by_path.values()) != current:
-        dump(table, list(by_path.values()))
+        dump(table, list(by_path.values()), mode=table.stat().st_mode & 0o777)
 
 
 def upgrade_demo(root, compose=False, *, domain_pool=False):
@@ -840,6 +923,7 @@ def prepare(root, admin, cache, queue, compose=False, *, domain_pool=False):
                               PAYMENT_EVENT_KEYS_FILE=public / "payment.jwks", RECONCILIATION_MARKET="on",
                               RECONCILIATION_MARKET_DEVELOPMENT_FILE=inputs / "market.json",
                               RECONCILIATION_COVERAGE_DEVELOPMENT_FILE=inputs / "coverage.json",
+                              RECONCILIATION_ATTESTATION_WALLET_REGISTRY_VERSION=WALLET_REGISTRY_VERSION,
                               RECONCILIATION_VERIFICATION="on", RECONCILIATION_LATE_PAYMENT_WINDOW="5s",
                               RECONCILIATION_ADMIN="on", RECONCILIATION_ADMIN_PAYMENT_ADDRESS=address("payment", compose),
                               RECONCILIATION_ADMIN_RP_ID=rp_id, RECONCILIATION_ADMIN_ORIGINS=platform_origin,
@@ -847,6 +931,8 @@ def prepare(root, admin, cache, queue, compose=False, *, domain_pool=False):
                               RECONCILIATION_PLUGIN_CHANNELS='{"sim_form_md5_verify":"sim_form_md5","epay_v1_verify":"epay_v1"}', RECON_DEPOSITS="off",
                               RECON_COLLECTION_ADDR="collection:9106" if compose else "127.0.0.1:9106",
                               RECON_COLLECTION_SERVER_NAME="collection", RECON_COLLECTION_JWKS_FILE=public / "collection.jwks")
+            elif svc == "settlement":
+                values.update(settlement_settings(compose, public, values["IAM_ASSERTION_KEYS_FILE"]))
             elif svc == "backend":
                 values.update(HTTP_ADDR=listen + ":8080", ADMIN_HTTP_ADDR=listen + ":8081", SELLER_HTTP_ADDR=listen + ":8082",
                               IAM_GRPC_ADDR=address("iam", compose), PAYMENT_GRPC_ADDR=address("payment", compose),

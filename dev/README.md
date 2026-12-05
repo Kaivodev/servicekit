@@ -361,9 +361,39 @@ stack transport mtls
 
 Check `stack transport status` at any time. Stop all managed processes, including the separate ledger reader, before switching. If the stack was already prepared for plaintext, rerun `stack transport plaintext` once while stopped to update the existing gateways and clients. Both transports reuse the same gateway addresses, databases and KEKs.
 
-In plaintext, payment and reconciliation call their respective gateways with service tokens. Settlement and the deposit tools still require mTLS. Disable deposits before switching to plaintext. The cashier and its health probe continue using HTTPS and the stack CA.
+In plaintext, payment and reconciliation call their respective gateways with service tokens. The controller includes settlement when withdrawals are enabled. Disable deposits before switching to plaintext because devcollection requires mTLS. The cashier and its health probe continue using HTTPS and the stack CA.
 
 The controller starts `kaivo-devtoken` before the gateways and stops it last. The issuer keeps its signing key in `native/token-issuer/issuer.key` with mode 0600. It creates a file for each caller and target in `PEERS` and `GATEWAYS` under `native/tokens/<caller>/<target>`. Tokens expire after ten minutes and rotate every four minutes. Each caller receives its own token directory. The gateways verify tokens with `token-issuer/jwks.json`, issuer `kaivo-native` and namespace `local`. Notifier uses its own identity, and the second ledger reader uses ledger's identity. The controller keeps the TLS settings on disk for the switch back to mTLS. Compose uses mTLS.
+
+## Settlement withdrawals
+
+Native and Compose `prepare` write the settlement peer addresses, public verification key paths, a stack-specific test provider key, and the development chain, token, fee and policy settings to `env/settlement.env`. The address cooling period is 30 seconds and two confirmations are required. Settlement and reconciliation receive the same wallet registry name. The legacy build ignores these settings. Withdrawals default to off.
+
+| Native transport | Withdrawals off | Withdrawals on |
+| --- | --- | --- |
+| mTLS | Runs settlement. The legacy build needs no chain RPC. | Runs devchain and settlement. Backend connects to settlement. |
+| Plaintext | Omits settlement. | Runs devchain and settlement with service tokens for gRPC. Backend connects to settlement. |
+
+With withdrawals off, backend starts without a settlement address. With mTLS, enabling deposits also starts devchain and devcollection. A withdrawal build needs devchain even in mTLS mode. Devchain serves an existing deposit dataset when there is one and a single genesis block otherwise; `withdrawals-on` always creates the genesis file as the fallback. Run `withdrawals-on` and `withdrawals-off` on a stopped stack. Disabling withdrawals preserves the dataset and env files.
+
+Three things do not depend on the switch. `prepare` and `demo-config` add the settlement routes to the IAM route registry; IAM answers "no grant" for a route whose permission its database does not know. `prepare` gives reconciliation the wallet registry name; reconciliation reads it only when attestation issuance is on. With withdrawals off the controller never passes a settlement address to backend, even if `env/backend.env` contains one.
+
+`withdrawals-on` checks `env/settlement.env`, `env/reconciliation.env` and the route registry before it writes anything. An existing stack keeps its generated settlement peer list on disk; with withdrawals on, the controller starts settlement with ledger and reconciliation added to that list unless the list was customised.
+
+To enable withdrawals on an existing native stack, use the `stack` shell function above.
+
+1. Run `stack down`.
+2. Check out a settlement build with withdrawals and backend and IAM builds that know the settlement routes. Run `stack build`.
+3. Run `stack migrate`.
+4. Run `stack withdrawals-on` to add missing settings and IAM routes.
+5. Run `stack up`, then `stack status`. The controller waits for devchain, IAM, ledger and reconciliation before starting settlement.
+
+**Limitations**
+
+- Devchain answers `eth_chainId` for chain 31337 at startup and on readiness checks. It lacks balance, nonce and broadcast calls, so payouts cannot complete against it.
+- Compose has no devchain service. The withdrawal build cannot become ready with the generated Compose configuration.
+- Plaintext service-token compatibility between the withdrawal build and its peers is not yet exercised.
+- The stack does not enable attestation issuance in reconciliation or withdrawal event consumption in ledger. Settlement accepts addresses, quotes and withdrawals and reserves funds, but its payout batch does not run without a fresh attestation, and ledger does not settle or release reservations from settlement events.
 
 ## Native telemetry and logs
 

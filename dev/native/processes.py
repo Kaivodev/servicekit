@@ -13,10 +13,14 @@ import time
 
 import telemetry
 
-from stack_config import DEPOSIT_SERVICES, GATEWAYS, LIBRARY, PEERS, PORTS, SERVICES, TOKEN_ISSUER, deposit_settings, read_env, write
+from deposit_scenario import ensure_genesis
+from stack_config import (DEVCHAIN_ID, DEPOSIT_SERVICES, GATEWAYS, LIBRARY, PEERS, PORTS, SERVICES, TOKEN_ISSUER,
+                          address, deposit_settings, ensure_devchain_env, read_env, upgrade_settlement, write)
 
 
 TOKEN_SERVICES = tuple(name for name in SERVICES if name != "cashier")
+GENESIS = "data/devchain/genesis.json"
+MANAGED_PROCESSES = (*telemetry.PROCESSES, "devtoken", "queue-redis", *DEPOSIT_SERVICES, *GATEWAYS, *SERVICES, "ledger-reader")
 
 
 def transport(root):
@@ -33,6 +37,30 @@ def token_targets():
     return targets
 
 
+def withdrawal_dataset(root, env):
+    path = root / env["AIPAY_DEVCHAIN_DATASET"]
+    if path.exists() or path.is_symlink():
+        return path
+    # Leave deposits/ available for the seller's first deposit scenario.
+    return root / GENESIS
+
+
+def withdrawals(root, enabled):
+    if any(request(name, "pid") for name in MANAGED_PROCESSES):
+        raise ValueError("run down before changing the withdrawal configuration")
+    marker = root / "withdrawals.enabled"
+    if enabled:
+        upgrade_settlement(root)
+        ensure_devchain_env(root)
+        # Always keep the fallback, so removing a deposit dataset later cannot strand devchain.
+        ensure_genesis(root / GENESIS)
+        (root / "logs/devchain").mkdir(mode=0o700, parents=True, exist_ok=True)
+        write(marker, "", mode=0o600)
+    else:
+        marker.unlink(missing_ok=True)
+    print("Withdrawals enabled" if enabled else "Withdrawals disabled")
+
+
 def service_env(root, name):
     # In particular do not inherit admin DSNs, module tokens or another service's keys.
     env = {k: os.environ[k] for k in ("PATH", "LANG", "TZ", "TMPDIR") if k in os.environ}
@@ -42,6 +70,18 @@ def service_env(root, name):
         owner = "ledger" if name == "ledger-reader" else name
         env.update(read_env(root / "env" / (owner + ".env")))
         env.update(deposit_settings(root, owner))
+        withdrawals_enabled = (root / "withdrawals.enabled").is_file()
+        if owner == "backend":
+            if withdrawals_enabled:
+                env.update(AIPAY_SETTLEMENT_GRPC_ADDR=address("settlement", False), AIPAY_SETTLEMENT_SERVER_NAME="settlement")
+            else:
+                env.pop("AIPAY_SETTLEMENT_GRPC_ADDR", None)
+                env.pop("AIPAY_SETTLEMENT_SERVER_NAME", None)
+        elif withdrawals_enabled and owner == "settlement" and env.get("AIPAY_RPC_ALLOWED_PEERS") == "settlement,probe,backend":
+            # Upgrade the old generated policy at startup, preserving custom allowlists.
+            env["AIPAY_RPC_ALLOWED_PEERS"] = "settlement,probe," + PEERS["settlement"]
+        elif withdrawals_enabled and owner == "devchain" and not (root / "deposits.enabled").is_file():
+            env["AIPAY_DEVCHAIN_DATASET"] = str(withdrawal_dataset(root, env))
         env["AIPAY_LOG_OUTPUT"] = "stdout" if (root / "logs.stdout").exists() else "file"
         if owner in TOKEN_SERVICES and transport(root) == "plaintext":
             for k in tuple(env):
@@ -61,16 +101,22 @@ def service_env(root, name):
 
 
 def services(root):
-    deposits = DEPOSIT_SERVICES if (root / "deposits.enabled").is_file() else ()
+    deposits = (root / "deposits.enabled").is_file()
+    withdrawals = (root / "withdrawals.enabled").is_file()
     managed = telemetry.PROCESSES if telemetry.state(root)["mode"] == "local" else ()
     plaintext = transport(root) == "plaintext"
     if plaintext and deposits:
         raise ValueError("plaintext conflicts with deposits-on because devcollection requires mTLS")
     issuer = ("devtoken",) if plaintext else ()
-    # The line-6000 settlement binary only accepts mTLS and has no K2 workload.
-    workloads = tuple(s for s in SERVICES if not (plaintext and s == "settlement"))
+    tools = ()
+    if deposits:
+        tools = DEPOSIT_SERVICES
+    elif withdrawals:
+        tools = ("devchain",)
+    # A settlement build without withdrawals requires mTLS.
+    workloads = tuple(s for s in SERVICES if not (plaintext and not withdrawals and s == "settlement"))
     queue = ("queue-redis",) if (root / "data/queue-redis/redis.conf").exists() else ()
-    return issuer + managed + queue + deposits + tuple(GATEWAYS) + workloads
+    return issuer + managed + queue + tools + tuple(GATEWAYS) + workloads
 
 
 def command(root, name):
@@ -112,7 +158,7 @@ def health(root, name):
             try:
                 conn.request("POST", "/", '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}')
                 response = conn.getresponse()
-                return response.status == 200 and json.load(response).get("result") == "0x7a69"
+                return response.status == 200 and json.load(response).get("result") == hex(DEVCHAIN_ID)
             finally:
                 conn.close()
         if name == "devcollection":

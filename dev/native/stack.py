@@ -19,7 +19,7 @@ from stack_config import (DEPOSIT_SERVICES, GATEWAYS, LIBRARY, OWNERS, SERVICES,
 from deposit_scenario import SPEC, generate
 from verify import epay_handoff, verify, verify_gateway_transport
 import telemetry
-from processes import health, request, service_env, services, start, stop, supervise, transport
+from processes import MANAGED_PROCESSES, health, request, service_env, services, start, stop, supervise, transport, withdrawals
 
 ROOT = STATE / "native"
 
@@ -167,7 +167,7 @@ def deposits(root, seller, finalized, spec=None, delay_collection=False):
 
 
 def change_mode(root, action, mode, endpoint=None):
-    if any(request(name, "pid") for name in (*telemetry.PROCESSES, "devtoken", "queue-redis", *DEPOSIT_SERVICES, *GATEWAYS, *SERVICES, "ledger-reader")):
+    if any(request(name, "pid") for name in MANAGED_PROCESSES):
         raise ValueError(f"run down before changing {action}")
     if action == "telemetry":
         telemetry.configure(root, mode, endpoint)
@@ -267,6 +267,8 @@ def main():
     modes.add_parser("off")
     modes.add_parser("status")
     sub.add_parser("logs").add_argument("mode", choices=("stdout", "file"))
+    sub.add_parser("withdrawals-on")
+    sub.add_parser("withdrawals-off")
     enable = sub.add_parser("deposits-on")
     enable.add_argument("--seller-account-id", required=True)
     enable.add_argument("--finalized", type=int)
@@ -355,6 +357,8 @@ def main():
             else:
                 marker.unlink(missing_ok=True)
             start(ROOT, "ledger")
+        elif args.action in ("withdrawals-on", "withdrawals-off"):
+            withdrawals(ROOT, args.action == "withdrawals-on")
         elif args.action in ("deposits-on", "deposits-off"):
             deposits(ROOT, getattr(args, "seller_account_id", None), getattr(args, "finalized", None), getattr(args, "spec", None),
                      getattr(args, "delay_ledger_collection", False))

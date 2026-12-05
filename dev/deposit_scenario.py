@@ -9,15 +9,26 @@ import tempfile
 from time import time
 import uuid
 
-from stack_config import PORTS, dump, save_env
+from stack_config import DEVCHAIN_ID, DEVCHAIN_TOKEN, PORTS, dump, save_env
 
 SPEC = Path(__file__).with_name("deposit_spec.json")
-CONTRACT = "0x55d398326f99059fF775485246999027B3197955"
+CONTRACT = DEVCHAIN_TOKEN
 TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
 
 def digest(*parts):
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def ensure_genesis(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("devchain dataset must be a regular file")
+    if not path.exists():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent = "0x" + "00" * 32
+        block = dict(number="0x0", hash="0x" + digest("block", 0, parent, 0, []),
+                     parentHash=parent, timestamp="0x0", transactions=[])
+        dump(path, dict(chain_id=DEVCHAIN_ID, finalized=0, blocks=[block], receipts={}))
 
 
 def ledger_units(raw):
@@ -91,14 +102,14 @@ def generate(out, account_id, spec_path=SPEC, *, rpc_url=None, bindings_file=Non
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         stage = Path(tmp) / "deposits"
         stage.mkdir(mode=0o700)
-        dump(stage / "scenario.json", dict(chain_id=31337, **binding, receipts=claims, replay_key=replay_key))
-        dump(stage / "chain.json", dict(chain_id=31337, finalized=finalized, blocks=blocks, receipts=receipts))
+        dump(stage / "scenario.json", dict(chain_id=DEVCHAIN_ID, **binding, receipts=claims, replay_key=replay_key))
+        dump(stage / "chain.json", dict(chain_id=DEVCHAIN_ID, finalized=finalized, blocks=blocks, receipts=receipts))
         dump(stage / "bindings.json", dict(version="dev-bindings-v1", bindings=[
             dict(**binding, valid_from_block=1, valid_to_block=latest)]))
         save_env(stage / "reconciliation.env", {
             "AIPAY_RECON_POLL_INTERVAL": "1s", "AIPAY_RECON_BATCH": "100",
             "AIPAY_RECON_EVM_RPC_URL": rpc_url or f"http://127.0.0.1:{PORTS['devchain']}", "AIPAY_RECON_EVM_TIMEOUT": "5s",
-            "AIPAY_RECON_EVM_CHAIN_ID": "31337", "AIPAY_RECON_EVM_REGISTRY_VERSION": "bsc-usdt-v1",
+            "AIPAY_RECON_EVM_CHAIN_ID": DEVCHAIN_ID, "AIPAY_RECON_EVM_REGISTRY_VERSION": "bsc-usdt-v1",
             "AIPAY_RECON_BINDINGS_FILE": bindings_file or out.resolve() / "bindings.json",
             "AIPAY_RECON_SCREENING_MODE": "development_allow", "AIPAY_RECON_SCREENING_POLICY": "seller-deposit-v1"})
         stage.rename(out)
