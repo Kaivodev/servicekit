@@ -301,6 +301,8 @@ func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
 			pkg := filepath.Join(packages, code)
 			expectedABI := requested
 			var receipt []byte
+			// ABI v3 reports the digest from `package`; ABI v4 reports it from `replay`.
+			receiptCommand := "package"
 			if prebuilt == "" {
 				layout := layouts[code]
 				expectedABI = layout.abi
@@ -312,7 +314,10 @@ func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
 				build := filepath.Join(dist, "build", code)
 				tool.run("build", "--plugin", layout.dir, "--out", build)
 				receipt = tool.run("package", "--dir", build, "--out", pkg)
-				tool.run("replay", "--dir", pkg, "--out", filepath.Join(dist, code+"-replay.json"))
+				replay := tool.run("replay", "--dir", pkg, "--out", filepath.Join(dist, code+"-replay.json"))
+				if layout.abi == 4 {
+					receiptCommand, receipt = "replay", replay
+				}
 			}
 			p := d.checkGatewayPackage(code, pkg, file(filepath.Join(pkg, "manifest.json")), file(filepath.Join(pkg, "plugin.wasm")), head, expectedABI, toolsFor)
 			fixtures, err := os.ReadDir(filepath.Join(pkg, "fixtures"))
@@ -320,7 +325,7 @@ func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
 			require(len(fixtures) > 0, "missing gateway package fixtures: "+code)
 			hash := hex.EncodeToString(p.digest)
 			if prebuilt == "" {
-				require(slices.Contains(strings.Split(string(receipt), "\n"), "package_sha256 "+hash), "package digest differs from pluginctl package output")
+				require(slices.Contains(strings.Split(string(receipt), "\n"), "package_sha256 "+hash), "package digest differs from pluginctl "+receiptCommand+" output")
 			}
 			fmt.Printf("%s source_commit %s package_sha256 %s\n", code, p.commit, hash)
 			d.evidence("commit", p.commit)
