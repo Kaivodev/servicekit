@@ -438,7 +438,7 @@ func comparePublishedVersions(a, b string) int {
 	})
 }
 
-func (p a144Plugin) newestPublished(d *driver) object {
+func (p channelPlugin) newestPublished(d *driver) object {
 	var latest object
 	version := ""
 	for row := range p.versions(d) {
@@ -454,7 +454,7 @@ func (p a144Plugin) newestPublished(d *driver) object {
 	return latest
 }
 
-func (trade a144Plugin) restoreNewest(d *driver) {
+func (trade channelPlugin) restoreNewest(d *driver) {
 	var latest object
 	d.liveStep("Select the newest published trade version for restoration", func() {
 		d.login("operations")

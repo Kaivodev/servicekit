@@ -151,6 +151,15 @@ func (d *driver) setupChannel(variant string) {
 	op := d.browser("operations")
 	key := func(k string) string { return channelKey(variant, k) }
 	step := func(label string, run func()) { d.step(channelStepName(variant, label), run) }
+	var tradeSwitch, verifySwitch *setupPluginSwitch
+	if !live && d.native() {
+		abi := d.recordedPluginABI(code)
+		requireMatchingPartner(code, abi, d.recordedPluginABI(code+"_verify"))
+		requested := requestedPluginABI("")
+		require(requested == 0 || requested == abi, fmt.Sprintf("%s is staged for ABI v%d; run demo setup packages for ABI v%d", code, abi, requested))
+		tradeSwitch = d.planPluginSwitch(code, key("channel"))
+		verifySwitch = d.planPluginSwitch(code+"_verify", key("verify-account"))
+	}
 	epay := code == epayChannel
 	var timeout string
 
@@ -222,6 +231,9 @@ func (d *driver) setupChannel(variant string) {
 	})
 	if epay && !live {
 		d.liveStep(key("EPay 通道凭据核对"), func() {
+			if tradeSwitch != nil {
+				return // The enable approval replaces the configuration and credentials together.
+			}
 			current := op.api("GET", "/channel-accounts/"+ch, "", nil)
 			c := obj(current["configuration"])
 			require(c["channel_code"] == code, "expected an EPay channel")
@@ -239,6 +251,9 @@ func (d *driver) setupChannel(variant string) {
 	}
 	version := func() int64 { return num(op.api("GET", "/channel-accounts/"+ch, "", nil), "control_version") }
 	step("支付插件绑定", func() {
+		if tradeSwitch != nil {
+			return
+		}
 		plugin := d.required("plugin/" + code)
 		// payment binds every enable proposal to the plugin's own control version.
 		var pluginVersion int64
@@ -269,6 +284,9 @@ func (d *driver) setupChannel(variant string) {
 		label = d.paymentEnable(label, body, abi, explicitConfiguration(abi, abi), variant, spec.tradeConfig)
 		submit(label, "plugin-enables", body)
 	})
+	if tradeSwitch != nil {
+		tradeSwitch.apply(d)
+	}
 	step("通道启用", func() {
 		for _, effective := range []string{key("effective/channel"), "effective/merchant", key("effective/risk")} {
 			t, e := time.Parse(time.RFC3339Nano, d.required(effective))
@@ -325,6 +343,9 @@ func (d *driver) setupChannel(variant string) {
 		d.put(key("query-ref"), str(r, "credentials_ref"))
 	})
 	step("核验账户与启用", func() {
+		if verifySwitch != nil {
+			return
+		}
 		p := "/verification/accounts"
 		c := d.queryAccountConfig(variant, ch, verifyID, "Demo query", spec.queryConfig)
 		op.approve(key("verification-account"), "reconciliation", p+"/requests", p, object{"change": object{"expected_control_version": 0, "configuration": c}})
@@ -337,6 +358,9 @@ func (d *driver) setupChannel(variant string) {
 		p = "/verification/enables"
 		op.approve(key(label), "reconciliation", p+"/requests", p, object{"verification_account_id": verifyID, "expected_control_version": num(v, "control_version"), "plugin_version_id": d.required("plugin/" + code + "_verify")})
 	})
+	if verifySwitch != nil {
+		verifySwitch.apply(d)
+	}
 }
 
 func (d *driver) publishChannelPlugins(code string) {

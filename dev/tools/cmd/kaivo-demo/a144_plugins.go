@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"iter"
 	"net/url"
-	"path/filepath"
 	"slices"
+	"strings"
 
 	pay "github.com/Kaivodev/protobuf/gen/go/aipay/payment/v1"
 	rec "github.com/Kaivodev/protobuf/gen/go/aipay/reconciliation/v1"
@@ -15,23 +15,25 @@ import (
 )
 
 // The two owners expose different version and publication-status field names.
-type a144Plugin struct {
+type channelPlugin struct {
 	code, minimum, owner                        string
 	accountID, accountPath, accountField        string
 	plugins, enables, versionField, statusField string
 }
 
-func (p a144Plugin) account(d *driver) object {
+func (p channelPlugin) family() string { return strings.TrimSuffix(p.code, "_verify") }
+
+func (p channelPlugin) account(d *driver) object {
 	view := d.browser("operations").api("GET", p.accountPath+"/"+p.accountID, "", nil)
 	c := obj(view["configuration"])
-	require(c[p.accountField] == p.accountID && c["channel_account_id"] == d.required("uuid/"+channelKey(epayChannel, "channel")), "EPay account binding mismatch")
+	require(c[p.accountField] == p.accountID && c["channel_account_id"] == d.required("uuid/"+channelKey(p.family(), "channel")), "account binding mismatch for "+p.code)
 	if p.owner == "payment" {
-		require(c["enabled"] == true && c["channel_code"] == p.code, "EPay trade channel is not enabled")
+		require(c["channel_code"] == p.code && (d.scope == "setup" || c["enabled"] == true), "trade channel is not enabled: "+p.code)
 	}
 	return view
 }
 
-func (p a144Plugin) find(d *driver, field, value string) object {
+func (p channelPlugin) find(d *driver, field, value string) object {
 	for row := range p.versions(d) {
 		if row[field] == value {
 			return row
@@ -40,7 +42,7 @@ func (p a144Plugin) find(d *driver, field, value string) object {
 	return nil
 }
 
-func (p a144Plugin) versions(d *driver) iter.Seq[object] {
+func (p channelPlugin) versions(d *driver) iter.Seq[object] {
 	return func(yield func(object) bool) {
 		seen := map[string]bool{}
 		for cursor := ""; ; {
@@ -65,7 +67,7 @@ func (p a144Plugin) versions(d *driver) iter.Seq[object] {
 
 // Plugin list rows have no ABI. The approved publication identifies the
 // manifest even when an operator published the target outside this driver.
-func (p a144Plugin) publishedManifest(d *driver, row object) object {
+func (p channelPlugin) publishedManifest(d *driver, row object) object {
 	id := str(row, "publication_approval_request_id")
 	reviewer := approvers[0]
 	d.login(reviewer)
@@ -94,27 +96,39 @@ func (p a144Plugin) publishedManifest(d *driver, row object) object {
 	return m
 }
 
-func (p a144Plugin) checkAccount(d *driver, account, manifest object) {
+func (p channelPlugin) checkAccount(d *driver, account, manifest object) {
 	c := obj(account["configuration"])
 	if p.owner == "reconciliation" {
-		require(account["enabled"] == true, "EPay verification account is not enabled")
+		require(account["enabled"] == true, "verification account is not enabled: "+p.code)
 	}
 	if wire, _ := c["config_json"].(string); wire != "" {
 		var config object
 		decode(raw(wire), &config)
-		require(config["gateway"] == d.addresses().gateway && config["pid"] == "1001", "EPay account does not point to the demo simulator")
+		require(config["gateway"] == d.addresses().gateway, "unexpected simulator gateway for "+p.code)
+		if p.family() == md5Channel {
+			require(config["account_id"] == simulatorAccount(md5Channel), "unexpected form-md5 simulator account")
+			return
+		}
+		require(config["pid"] == "1001", "unexpected EPay simulator account")
 		t := d.setupTimeout(epayChannel).forABI(num(manifest, "abi_version"))
 		t.validate(manifest)
 		require(config[unpaidTimeoutField] == t.Value, "EPay unpaid order timeout differs from the setup record for the bound ABI")
 	}
 }
 
-func (p a144Plugin) enabled(d *driver) object {
+func (p channelPlugin) enabled(d *driver) object {
 	account := p.account(d)
+	return p.binding(d, account, true)
+}
+
+func (p channelPlugin) binding(d *driver, account object, checkConfig bool) object {
 	plugin := p.find(d, "plugin_version_id", str(account, "plugin_version_id"))
-	require(plugin != nil && plugin[p.statusField] == "executed" && plugin["emergency_disabled"] == false, "no approved and enabled bound plugin found for "+p.code)
+	require(plugin != nil && plugin[p.statusField] == "executed", "no published bound plugin found for "+p.code)
 	manifest := p.publishedManifest(d, plugin)
-	p.checkAccount(d, account, manifest)
+	if checkConfig {
+		require(plugin["emergency_disabled"] == false, "bound plugin is disabled: "+p.code)
+		p.checkAccount(d, account, manifest)
+	}
 	digest := raw(str(plugin, "package_sha256"))
 	require(len(digest) == 32, "invalid digest for bound plugin "+p.code)
 	return object{"account_id": p.accountID, "control_version": account["control_version"],
@@ -122,23 +136,15 @@ func (p a144Plugin) enabled(d *driver) object {
 		"package_sha256": hex.EncodeToString(digest), "publication_approval_request_id": str(plugin, "publication_approval_request_id")}
 }
 
-func (p a144Plugin) upgrade(d *driver, version, ref string) string {
-	op := d.browser("operations")
+func (p channelPlugin) upgrade(d *driver, version, ref string) string {
 	digest := d.required("hash/" + packageKey(p.code, ref))
 	label := p.code + "/" + digest
 	var target string
 	d.liveStep("核对并双批发布 "+p.code, func() {
-		d.login("operations")
-		plugin := p.find(d, p.versionField, version)
-		if plugin != nil {
-			require(hex.EncodeToString(raw(str(plugin, "package_sha256"))) == digest, "a different package digest is already registered for "+p.code+" "+version)
-		}
-		if plugin != nil && plugin[p.statusField] == "executed" {
-			target = str(plugin, "plugin_version_id")
-			d.evidence("已发布审批", str(plugin, "publication_approval_request_id"))
-		} else {
-			m := op.approve(label+"/publish", p.owner, p.plugins, p.plugins, d.uploadPackage(p.code, ref))
-			target = str(obj(m["plugin_version"]), "plugin_version_id")
+		var existing string
+		target, existing = p.publish(d, version, ref, label)
+		if existing != "" {
+			d.evidence("已发布审批", existing)
 		}
 		d.evidence("包摘要", digest)
 	})
@@ -146,80 +152,108 @@ func (p a144Plugin) upgrade(d *driver, version, ref string) string {
 	return target
 }
 
-func (p a144Plugin) enable(d *driver, target, digest string) {
-	op := d.browser("operations")
+func (p channelPlugin) publish(d *driver, version, ref, label string) (target, existingApproval string) {
+	digest := d.required("hash/" + packageKey(p.code, ref))
+	d.login("operations")
+	plugin := p.find(d, p.versionField, version)
+	if plugin != nil {
+		require(hex.EncodeToString(raw(str(plugin, "package_sha256"))) == digest, "a different package digest is already registered for "+p.code+" "+version)
+	}
+	if plugin != nil && plugin[p.statusField] == "executed" {
+		return str(plugin, "plugin_version_id"), str(plugin, "publication_approval_request_id")
+	}
+	m := d.browser("operations").approve(label+"/publish", p.owner, p.plugins, p.plugins, d.uploadPackage(p.code, ref))
+	return str(obj(m["plugin_version"]), "plugin_version_id"), ""
+}
+
+func (p channelPlugin) enable(d *driver, target, digest string) {
 	label := p.code + "/" + digest
 	step := "双批切换 " + p.code
 	if isA145Scenario(d.scope) {
 		step = "Enable " + p.code + " version " + target
 	}
 	d.liveStep(step, func() {
-		d.login("operations")
-		account := p.account(d)
-		plugin := p.find(d, "plugin_version_id", target)
-		require(plugin != nil && plugin[p.statusField] == "executed" && plugin["emergency_disabled"] == false, "plugin is unpublished or disabled: "+p.code)
-		require(hex.EncodeToString(raw(str(plugin, "package_sha256"))) == digest, "published package digest changed before binding")
-		manifest := p.publishedManifest(d, plugin)
-		abi := num(manifest, "abi_version")
-		boundABI := abi
-		if bound := p.find(d, "plugin_version_id", str(account, "plugin_version_id")); bound != nil {
-			boundABI = num(p.publishedManifest(d, bound), "abi_version")
-		}
-		// An ABI change in either direction (A145 returns a v4 channel to a
-		// historical v3 package) and every v4 enable carry the target ABI's
-		// configuration. Same-ABI v3 switches keep their original requests.
-		explicit := explicitConfiguration(abi, boundABI)
-		var spec channelSpec
-		pending := "verification-switch/" + p.accountID
-		if explicit {
+		current := p.bind(d, target, digest, label, 0)
+		d.evidence("启用后绑定", current)
+	})
+}
+
+func (p channelPlugin) bind(d *driver, target, digest, label string, expectedABI int64) object {
+	op := d.browser("operations")
+	d.login("operations")
+	account := p.account(d)
+	plugin := p.find(d, "plugin_version_id", target)
+	require(plugin != nil && plugin[p.statusField] == "executed" && plugin["emergency_disabled"] == false, "plugin is unpublished or disabled: "+p.code)
+	require(hex.EncodeToString(raw(str(plugin, "package_sha256"))) == digest, "published package digest changed before binding")
+	manifest := p.publishedManifest(d, plugin)
+	abi := num(manifest, "abi_version")
+	require(expectedABI == 0 || abi == expectedABI, "published target ABI differs from the staged package: "+p.code)
+	boundABI := abi
+	if id, _ := account["plugin_version_id"].(string); id == "" {
+		boundABI = 0 // A verification config change can leave the account unbound on retry.
+	} else if bound := p.find(d, "plugin_version_id", id); bound != nil {
+		boundABI = num(p.publishedManifest(d, bound), "abi_version")
+	}
+	// An ABI change in either direction (A145 returns a v4 channel to a
+	// historical v3 package) and every v4 enable carry the target ABI's
+	// configuration. Same-ABI v3 switches keep their original requests.
+	explicit := explicitConfiguration(abi, boundABI)
+	var spec channelSpec
+	pending := "verification-switch/" + p.accountID
+	if explicit {
+		var timeout string
+		if p.family() == epayChannel {
 			t := d.setupTimeout(epayChannel).forABI(abi)
 			t.validate(manifest)
-			spec = channelSetup(epayChannel, d.addresses().gateway, t.Value)
-			if p.owner == "reconciliation" {
-				// Changing query configuration disables the account. Save the
-				// target first so a restart can finish the second approval.
-				d.put(pending, object{"target": target, "digest": digest})
-				c := obj(account["configuration"])
-				want := d.queryAccountConfig(epayChannel, str(c, "channel_account_id"), p.accountID, str(c, "name"), spec.queryConfig)
-				account = ensureVerificationConfig(op, fmt.Sprintf("%s/v%d", label, abi), account, want)
-			}
+			timeout = t.Value
 		}
-		if account["plugin_version_id"] != target || p.owner == "reconciliation" && account["enabled"] != true {
-			version := num(account, "control_version")
-			pluginVersion := num(plugin, "control_version")
-			body := object{p.accountField: p.accountID, "expected_control_version": version, "plugin_version_id": target, "expected_plugin_control_version": pluginVersion}
-			enable := fmt.Sprintf("%s/enable/%d/%d", label, version, pluginVersion)
-			if p.owner == "payment" {
-				enable = d.paymentEnable(enable, body, abi, explicit, epayChannel, spec.tradeConfig)
-			} else if explicit {
-				enable += fmt.Sprintf("/v%d", abi)
-			}
-			op.approve(enable, p.owner, p.enables+"/requests", p.enables, body)
+		spec = channelSetup(p.family(), d.addresses().gateway, timeout)
+		if p.owner == "reconciliation" {
+			// Changing query configuration disables the account. Save the
+			// target first so a restart can finish the second approval.
+			d.put(pending, object{"target": target, "digest": digest})
+			c := obj(account["configuration"])
+			want := d.queryAccountConfig(p.family(), str(c, "channel_account_id"), p.accountID, str(c, "name"), spec.queryConfig)
+			account = ensureVerificationConfig(op, fmt.Sprintf("%s/v%d", label, abi), account, want)
 		}
-		current := p.enabled(d)
-		d.evidence("启用后绑定", current)
-		require(current["plugin_version_id"] == target && current["package_sha256"] == digest, "active plugin does not match the approved package for "+p.code)
-		if p.owner == "reconciliation" && explicit {
-			delete(d.data, pending)
-			d.save()
+	}
+	if account["plugin_version_id"] != target || p.owner == "reconciliation" && account["enabled"] != true {
+		version := num(account, "control_version")
+		pluginVersion := num(plugin, "control_version")
+		body := object{p.accountField: p.accountID, "expected_control_version": version, "plugin_version_id": target, "expected_plugin_control_version": pluginVersion}
+		enable := fmt.Sprintf("%s/enable/%d/%d", label, version, pluginVersion)
+		if p.owner == "payment" {
+			enable = d.paymentEnable(enable, body, abi, explicit, p.family(), spec.tradeConfig)
+		} else if explicit {
+			enable += fmt.Sprintf("/v%d", abi)
 		}
-	})
+		op.approve(enable, p.owner, p.enables+"/requests", p.enables, body)
+	}
+	current := p.enabled(d)
+	require(current["plugin_version_id"] == target && current["package_sha256"] == digest, "active plugin does not match the approved package for "+p.code)
+	if p.owner == "reconciliation" && explicit {
+		delete(d.data, pending)
+		d.save()
+	}
+	return current
 }
 
 // Resolve server-side bindings before the order exists. Setup checkpoints only
 // identify the demo accounts; they cannot establish which packages are live.
-func (d *driver) a144PluginAccounts() []a144Plugin {
-	return []a144Plugin{
-		{
-			code: epayChannel, minimum: "0.4.0", owner: "payment",
-			accountID: d.required("uuid/" + channelKey(epayChannel, "channel")), accountPath: "/channel-accounts", accountField: "channel_account_id",
-			plugins: "/plugins", enables: "/plugin-enables", versionField: "version", statusField: "publication_status",
-		}, {
-			code: epayChannel + "_verify", minimum: "0.3.0", owner: "reconciliation",
-			accountID: d.required("uuid/" + channelKey(epayChannel, "verify-account")), accountPath: "/verification/accounts", accountField: "verification_account_id",
-			plugins: "/verification/plugins", enables: "/verification/enables", versionField: "semver", statusField: "status",
-		},
+func (d *driver) a144PluginAccounts() []channelPlugin {
+	trade := pluginAccount(epayChannel, d.required("uuid/"+channelKey(epayChannel, "channel")))
+	verify := pluginAccount(epayChannel+"_verify", d.required("uuid/"+channelKey(epayChannel, "verify-account")))
+	trade.minimum, verify.minimum = "0.4.0", "0.3.0"
+	return []channelPlugin{trade, verify}
+}
+
+func pluginAccount(code, accountID string) channelPlugin {
+	if strings.HasSuffix(code, "_verify") {
+		return channelPlugin{code: code, accountID: accountID, owner: "reconciliation", accountPath: "/verification/accounts", accountField: "verification_account_id",
+			plugins: "/verification/plugins", enables: "/verification/enables", versionField: "semver", statusField: "status"}
 	}
+	return channelPlugin{code: code, accountID: accountID, owner: "payment", accountPath: "/channel-accounts", accountField: "channel_account_id",
+		plugins: "/plugins", enables: "/plugin-enables", versionField: "version", statusField: "publication_status"}
 }
 
 func (d *driver) a144Plugins() map[string]string {
@@ -252,8 +286,7 @@ func (d *driver) a144Plugins() map[string]string {
 			if !slices.Contains(outdated, p.code) {
 				continue
 			}
-			var manifest object
-			decode(file(filepath.Join(d.required("package/"+p.code), "manifest.json")), &manifest)
+			manifest := d.stagedManifest(p.code)
 			v := str(manifest, "version")
 			require(num(manifest, "abi_version") == 4 || versionAtLeast(v, p.minimum), fmt.Sprintf("upstream-gateway HEAD has %s version %s, requires %s or later", p.code, v, p.minimum))
 			versions[p.code] = v

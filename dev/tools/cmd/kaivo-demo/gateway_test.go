@@ -308,6 +308,7 @@ func TestResumeEPayChannelSetup(t *testing.T) {
 		{"stale digest", "new-ref", "old-digest", 3, false, true},
 		{"matching credentials", "new-ref", digest, 2, false, false},
 		{"matching v4", "new-ref", digest, 2, false, false},
+		{"reseal bound v4", "old-ref", digest, 6, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -320,12 +321,13 @@ func TestResumeEPayChannelSetup(t *testing.T) {
 				"卖方通道绑定/epay_v1", "通道定价/epay_v1", "风控/epay_v1"} {
 				d.put("step/setup/"+step, result{Name: step, Status: "ok"})
 			}
+			abi := int64(3)
+			if tc.name == "matching v4" || tc.name == "reseal bound v4" {
+				abi = 4
+			}
 			for _, code := range []string{epayChannel, epayChannel + "_verify"} {
-				abi := int64(3)
-				if tc.name == "matching v4" {
-					abi = 4
-				}
 				testSetupEPayPackage(d, code, abi)
+				d.put("hash/"+code, strings.Repeat("ac", 32))
 			}
 			d.put("trade-ref/epay_v1", "old-ref")
 			d.put("trade-digest/epay_v1", "old-digest")
@@ -334,6 +336,9 @@ func TestResumeEPayChannelSetup(t *testing.T) {
 			d.put("uuid/channel/epay_v1", "original")
 			d.put("plugin/epay_v1", "plugin")
 			m := file(filepath.Join(d.required("package/epay_v1"), "manifest.json"))
+			if tc.name == "reseal bound v4" {
+				m = encoded(testEPayManifest(epayChannel, 3))
+			}
 			d.put("write/setup/epay_v1/result", object{"material": object{"plugin_version": object{"plugin_version_id": "plugin", "manifest_json": b64.EncodeToString(m)}}})
 			d.put("seller-account", "seller")
 			d.put("user/operations", "operator")
@@ -359,15 +364,28 @@ func TestResumeEPayChannelSetup(t *testing.T) {
 					}
 					fmt.Fprintf(w, `{"code":200,"data":{"credentials_ref":"new-ref","credentials_sha256":%q}}`, digest)
 				case "GET /channel-accounts/original":
-					fmt.Fprintf(w, `{"code":200,"data":{"configuration":{"channel_code":"epay_v1","enabled":%t,"credentials_ref":%q,"credentials_sha256":%q},"control_version":%d}}`,
-						tc.enabled, tc.ref, tc.digest, tc.version)
+					var bound string
+					if tc.enabled {
+						bound = `"plugin_version_id":"server-version",`
+					}
+					fmt.Fprintf(w, `{"code":200,"data":{%s"configuration":{"channel_code":"epay_v1","enabled":%t,"credentials_ref":%q,"credentials_sha256":%q},"control_version":%d}}`,
+						bound, tc.enabled, tc.ref, tc.digest, tc.version)
 				case "GET /plugins":
-					fmt.Fprint(w, `{"code":200,"data":{"items":[{"plugin_version_id":"plugin","control_version":1}]}}`)
+					fmt.Fprintf(w, `{"code":200,"data":{"items":[{"plugin_version_id":"plugin","control_version":1},{"code":"epay_v1","version":"1.0.0","publication_status":"executed","plugin_version_id":"server-version","publication_approval_request_id":"publication","package_sha256":%q}]}}`, digest)
+				case "GET /approvals/payment/publication":
+					w.Write(encoded(object{"code": 200, "data": testPublication(epayChannel, "server-version", "1.0.0", abi, sum[:])}))
 				case "POST /channel-accounts/requests", "POST /plugin-enables/requests":
 					repair := strings.HasSuffix(r.URL.Path, "/channel-accounts/requests")
 					if repair {
 						body = obj(body["change"])
 						c := obj(body["configuration"])
+						label := fmt.Sprintf("update-merchant-key/%d/epay_v1", tc.version)
+						if r.Header.Get("Idempotency-Key") != d.required("uuid/write/setup/"+label) {
+							t.Error("changed same-ABI credential repair key")
+						}
+						if abi == 4 && c["config_json"] != accountConfigJSON(channelSetup(epayChannel, d.addresses().gateway, "3600").tradeConfig) {
+							t.Error("wrong same-ABI repair configuration")
+						}
 						if c["enabled"] != tc.enabled || c["credentials_ref"] != "new-ref" || c["credentials_sha256"] != digest {
 							t.Error("incorrect credential repair proposal")
 						}
@@ -393,6 +411,7 @@ func TestResumeEPayChannelSetup(t *testing.T) {
 			}))
 			defer srv.Close()
 			op.addr = strings.TrimPrefix(srv.URL, "http://")
+			setPublicationReviewer(d, op.addr)
 			reason := failureText(func() { d.setupChannel(epayChannel) })
 			if !strings.Contains(reason, "test approval boundary") || d.required("trade-ref/epay_v1") != "new-ref" ||
 				d.required("trade-digest/epay_v1") != digest {

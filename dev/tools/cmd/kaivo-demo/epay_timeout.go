@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -112,7 +111,7 @@ func (d *driver) setupManifest(code string) object {
 		require(str(p, "plugin_version_id") == d.required("plugin/"+code), "published plugin version mismatch")
 		b = raw(str(p, "manifest_json"))
 	} else {
-		b = file(filepath.Join(d.required("package/"+code), "manifest.json"))
+		return d.stagedManifest(code)
 	}
 	var m object
 	decode(b, &m)
@@ -122,10 +121,18 @@ func (d *driver) setupManifest(code string) object {
 
 func (d *driver) prepareEPayTimeout(variant string) epayTimeout {
 	ttl := instructionTTL(d.env("payment")["AIPAY_PLUGIN_INSTRUCTION_TTL"])
-	trade := d.setupManifest(epayChannel)
+	manifest := func(code string) object {
+		m := d.setupManifest(code)
+		if variant == epayChannel && d.native() && num(m, "abi_version") != d.recordedPluginABI(code) {
+			m = d.stagedManifest(code)
+			require(num(m, "abi_version") == d.recordedPluginABI(code), "staged EPay manifest changed since setup packages")
+		}
+		return m
+	}
+	trade := manifest(epayChannel)
 	t := configuredEPayTimeout(ttl, num(trade, "abi_version"))
 	t.validate(trade)
-	t.validate(d.setupManifest(epayChannel + "_verify"))
+	t.validate(manifest(epayChannel + "_verify"))
 	key := channelKey(variant, "unpaid-timeout")
 	if d.data[key] != nil {
 		require(d.setupTimeout(variant).TTLSeconds == t.TTLSeconds, "payment instruction TTL changed since EPay channel setup")

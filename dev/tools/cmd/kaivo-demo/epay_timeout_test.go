@@ -135,7 +135,7 @@ func TestPaymentEnableConfiguration(t *testing.T) {
 func TestA144TimeoutAcrossABIs(t *testing.T) {
 	d := newDriver(t.TempDir(), "", "setup")
 	d.put("unpaid-timeout/epay_v1", "4200")
-	p := a144Plugin{owner: "payment", code: epayChannel}
+	p := pluginAccount(epayChannel, "account")
 	for _, abi := range []int64{3, 4} {
 		m := testEPayManifest(epayChannel, abi)
 		want := configuredEPayTimeout(10*time.Minute, abi)

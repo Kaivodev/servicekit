@@ -98,7 +98,19 @@ On a stopped stack, `epay-on` adds missing simulator accounts and private handof
 
 `build --workspace` updates both kaivo-demo and the simulator. The controller copies go.mod and go.sum from the sibling upstream-sim repository into a temporary directory. It builds `./cmd/upstream-sim` with `GOWORK=off go build -mod=mod -modfile …` and writes it to the existing stack's `bin/upstream-sim`. If `stack coverage status` shows attestation, release and cancellation both require a valid attestation. You can run `stack coverage file` between `down` and `up` above.
 
-`packages` builds four packages. `channels` reuses completed md5 steps, obtains two approvals to lower the old channel's upper limit to 100 minor units, then provisions EPay. If EPay is bound to old credentials, the driver reseals them and checks the trade credential reference and digest before `支付插件绑定` (payment plugin binding). If either differs, it obtains two approvals to update the current channel version and preserves its enabled state. seller-offline requires new 2.00 CNY orders to be rejected while EPay is offline. Changing only the priority would still let form-md5 accept them.
+`packages` builds four packages. `channels` reuses completed md5 steps, obtains two approvals to lower the old channel's upper limit to 100 minor units, then provisions EPay. If EPay is bound to old credentials, the driver reseals them and checks the trade credential reference and digest before `支付插件绑定` (payment plugin binding). For a same-ABI binding, if either differs, it obtains two approvals to update the current channel version and preserves its enabled state. seller-offline requires new 2.00 CNY orders to be rejected while EPay is offline. Changing only the priority would still let form-md5 accept them.
+
+### Switching native demo channels from ABI v3 to v4
+
+With v4-capable payment, reconciliation and gateways running, use the existing stack and its demo checkpoints. From the servicekit root, run the two phases in order.
+
+```sh
+stack() { python3 -B dev/native/stack.py "$@"; }
+KAIVO_DEMO_PLUGIN_ABI=4 stack demo setup packages
+KAIVO_DEMO_PLUGIN_ABI=4 stack demo setup channels
+```
+
+For each selected simulator channel, the driver checks the trade and verification bindings against their published manifests. A switch reuses an approved package with the same digest or obtains two approvals to publish it. Payment switches the plugin and its registered credentials in one approval request. Reconciliation applies any query configuration change before enabling the plugin. Each change requires two approvals. Repeat the channels command after an interruption. The setup report records the previous and resulting versions and package digests.
 
 ### EPay test upstream integration
 
