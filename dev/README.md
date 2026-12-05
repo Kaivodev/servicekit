@@ -30,6 +30,23 @@ python3 dev/native/stack.py down
 - At startup, ledger loads `inputs/ledger/usd-rates.json` from `AIPAY_LEDGER_DEV_USD_RATES_FILE` and rereads it every 30 seconds by default. The file is a JSON array with one USDT/USD observation appended per market minute. `observed_at` is the start of that minute in UTC. `dev-a` quotes `1.0000` and `dev-b` quotes `0.9999`. Refreshing the same minute reuses the original record. If the append would exceed 64 KiB, the refresh reports an error and preserves the file. Archive older registered observations before retrying.
 - To deliver merchant notifications, supply `AIPAY_NOTIFIER_EGRESS_PROXY` and `AIPAY_NOTIFIER_ALLOWED_HOSTS` before prepare and provide a receiving endpoint that matches the merchant address. The native demo uses a local CONNECT proxy on 3128 and the exact hostname localhost. The development bot has a local test token and webhook secret. Port 9081 is reserved for the test Bot API. The native driver provides both test endpoints. Browser Cookie handling is described below.
 
+### Renewing native demo registrations
+
+On a long-lived stack, run these phases when registrations expire or enter their final hour. For lifetimes under two hours the driver uses half the pinned lifetime as the renewal margin. Use the existing private demo state and keep the demo fixture running.
+
+```sh
+stack() { python3 -B dev/native/stack.py "$@"; }
+stack demo setup registry
+stack demo setup seller
+stack demo setup channels
+```
+
+- `registry` checks both payment and reconciliation approvers and the backend approvers used by domain-pool or managed Telegram mode. Each owner permanently reserves enrolled credential IDs and public keys. Renewal registers a fresh software credential for the same person, IAM user and RP, using the pinned lifetime. Each dispute key uses its payment key's ID and credential, so expiring either renews that pair. IAM login and the non-expiring ledger registrations continue using the original authenticator.
+- `seller` refreshes the driver's review for the same IAM enrollment in `inputs/payment/seller-reviews.json`. Payment reads it on each review lookup and picks up the change immediately. An expired review issued by another reviewer needs that reviewer's action.
+- `channels` checks each selected channel's witnessed handoff against its sealed digest. It registers a replacement attestation for the same channel and digest. If the old attestation is still valid inside the margin, the driver first revokes it through the reconciliation owner CLI. An expired attestation can be replaced directly.
+
+For an explicitly provisioned live EPay channel, use its original operator file and run `stack demo setup epay-live` to renew its attestation. Repeat the same setup phase after an interruption. Private state keeps the original `registry-start` and records each replacement before the owner ceremony. Existing registrations outside the renewal margin retain their validity windows.
+
 ### Native domain pool (A154)
 
 The default is still the A153 single-domain cashier at `https://pay.aipay.test`. Enable pool mode for a new native stack with `python3 -B dev/native/stack.py prepare --domain-pool`. Upgrade a prepared native stack with `demo-config --domain-pool` while stopped. The upgrade reuses existing credentials, approvers' software keys and pool files.

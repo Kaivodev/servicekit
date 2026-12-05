@@ -16,10 +16,8 @@ type sellerReviewer interface {
 }
 
 // mergeSellerReview binds the development review to the actual IAM enrollment.
-// It keeps an active row, refuses a changed enrollment for the development
-// reviewer and an expired review by anyone else, and otherwise appends or
-// replaces the seller's row with a new development review.
-func mergeSellerReview(raw []byte, seller, owner, email string, now time.Time, validity time.Duration) ([]byte, bool) {
+// Only the development reviewer can renew its own enrollment inside the margin.
+func mergeSellerReview(raw []byte, seller, owner, email string, now time.Time, validity, margin time.Duration) ([]byte, bool) {
 	digest := fmt.Sprintf("%x", sha256.Sum256(encoded(object{"seller_account_id": seller, "user_id": owner, "email": email})))
 	var rows []json.RawMessage
 	require(json.Unmarshal(raw, &rows) == nil && rows != nil, "invalid payment seller reviews")
@@ -40,9 +38,11 @@ func mergeSellerReview(raw []byte, seller, owner, email string, now time.Time, v
 		index = i
 		if row.Reviewer == developmentReviewer {
 			require(row.Digest == digest, "development seller enrollment changed")
+			active = row.Until.After(now.Add(margin))
+		} else {
+			require(row.Until.After(now), "existing seller review has expired")
+			active = true
 		}
-		active = row.Until.After(now)
-		require(active || row.Reviewer == developmentReviewer, "existing seller review has expired")
 	}
 	if active {
 		return nil, false
@@ -62,7 +62,7 @@ func (d nativeEnvironment) sellerReview(seller, owner, email string, validity ti
 	require(env["AIPAY_ENVIRONMENT"] == "development", "payment requires AIPAY_ENVIRONMENT=development for demo inputs")
 	path := env["AIPAY_PAYMENT_DEV_SELLER_REVIEWS_FILE"]
 	require(path != "", "payment has no development seller reviews file")
-	if out, changed := mergeSellerReview(file(path), seller, owner, email, time.Now(), validity); changed {
+	if out, changed := mergeSellerReview(file(path), seller, owner, email, time.Now(), validity, renewalMargin(validity)); changed {
 		check(atomic(path, out))
 	}
 }

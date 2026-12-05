@@ -324,7 +324,8 @@ func (d *driver) setupChannel(variant string) {
 	if epay {
 		witnessStep = "EPay 同钥凭据见证"
 	}
-	step(witnessStep, func() {
+	witnessStep = channelStepName(variant, witnessStep)
+	d.registrationStep(witnessStep, func() {
 		creds := d.channelCredentials(variant, spec.queryFile, spec.queryKey)
 		source := "operator-file/EPAY_TEST_KEY"
 		if !live {
@@ -337,7 +338,14 @@ func (d *driver) setupChannel(variant string) {
 			require(b64.EncodeToString(sum[:]) == d.required(key("trade-digest")), "EPay witness differs from sealed trade credential")
 		}
 		kid := d.key(key("attestation"))
-		d.registry("attestations", kid, object{"id": kid, "channel_id": ch, "channel_code": code, "credentials_sha256": fmt.Sprintf("%x", sum), "valid_until": time.Now().Add(d.validity).UTC().Truncate(time.Second), "source": source, "witness": "demo-verification-witness"})
+		completed := d.data["step/"+d.scope+"/"+witnessStep] != nil
+		if completed {
+			require(b64.EncodeToString(sum[:]) == d.required(key("query-digest")), "verification credential differs from the sealed digest")
+		}
+		d.attestCredentials(object{"id": kid, "channel_id": ch, "channel_code": code, "credentials_sha256": fmt.Sprintf("%x", sum), "valid_until": time.Now().Add(d.validity).UTC().Format(time.RFC3339), "source": source, "witness": "demo-verification-witness"})
+		if completed {
+			return
+		}
 		r := op.write(key("seal"), "/verification/credentials", func() object { return object{"channel_account_id": ch, "credentials_json": b64.EncodeToString(b)} })
 		d.put(key("query-digest"), verifiedCredentialDigest(r, b))
 		d.put(key("query-ref"), str(r, "credentials_ref"))

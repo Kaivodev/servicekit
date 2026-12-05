@@ -271,7 +271,7 @@ func (b *browser) portalAPI(method, path, key string, body object, grant string,
 			b.d.save()
 		}
 		if b.d.liveEPay || b.d.scope == "invite" {
-			stop("%s %s → HTTP %d, backend code %d", method, label, code, env.Code)
+			panic(failure{reason: fmt.Sprintf("%s %s → HTTP %d, backend code %d", method, label, code, env.Code), method: method, path: path, httpStatus: code, businessCode: env.Code})
 		}
 		panic(failure{reason: fmt.Sprintf("%s %s → HTTP %d, backend code %d (%s)", method, label, code, env.Code, env.Message), method: method, path: path, httpStatus: code, businessCode: env.Code, message: env.Message})
 	}

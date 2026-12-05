@@ -160,10 +160,8 @@ func (d *driver) botChange(label, action string, bot demoBot, token, wantError s
 	for i, person := range approvers {
 		d.login(person)
 		vote := label + "/" + person
-		// Only the signed assertion is checkpointed. Replay it verbatim on resume.
-		assertion := d.ingressBody(vote, func() object { return object{"assertion": d.assert(person, digest[:])} })
 		path := botsPath + "/approvals/" + aid + "/assertions"
-		result := obj(d.browser(person).registryExchange("POST", path, d.key(d.scope+"/"+vote), assertion, nil, ""))
+		result := d.browser(person).writeApprovalAssertion("backend", vote, path, digest[:])
 		require(result["approval_request_id"] == aid && result["request_digest"] == request["request_digest"] && len(approvalRecords(result)) == i+1, "bot approval vote mismatch")
 		seen := map[string]bool{}
 		for _, v := range approvalRecords(result) {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 )
@@ -37,7 +38,7 @@ func (d *driver) coverage() {
 			r := d.browser("approver1").write(label, coveragePath+"/"+attID+"/revocation", func() object {
 				key := d.key("write/" + d.scope + "/" + label)
 				hash := coverageRevocationChallenge(d.required("user/approver1"), key, attID, raw(str(status, "request_digest")), reason)
-				return object{"reason": reason, "assertion": d.assert("approver1", hash[:])}
+				return object{"reason": reason, "assertion": d.assert(d.approvalSigner("reconciliation", "approver1"), hash[:])}
 			})
 			require(r["status"] == "revoked", "previous coverage attestation was not revoked")
 			status = d.coverageStatus()
@@ -202,9 +203,7 @@ func (d *driver) approveCoverage(address string) {
 	attID := str(m, "attestation_id")
 	for _, person := range approvers {
 		d.login(person)
-		r = d.browser(person).write("approve/"+aid+"/"+person, coveragePath+"/approvals/"+aid+"/assertions", func() object {
-			return object{"assertion": d.assert(person, digest)}
-		})
+		r = d.browser(person).writeApprovalAssertion("reconciliation", "approve/"+aid+"/"+person, coveragePath+"/approvals/"+aid+"/assertions", digest)
 		require(bytes.Equal(challenge("reconciliation", user, obj(r["approval"])), digest), "coverage approval material changed between signatures")
 	}
 	require(r["status"] == "current", "two approvals did not produce a current coverage attestation")
@@ -212,10 +211,11 @@ func (d *driver) approveCoverage(address string) {
 	require(len(votes) == 2, "expected both coverage approval records")
 	for _, person := range approvers {
 		matched := false
+		ids := d.approvalCredentialIDs("reconciliation", person)
 		for _, v := range votes {
 			record := obj(v)
 			if record["request_id"] == aid && record["approver_id"] == d.required("uuid/person/"+person) &&
-				obj(record["assertion"])["credential_id"] == b64.EncodeToString(d.credential(person).ID) {
+				slices.Contains(ids, str(obj(record["assertion"]), "credential_id")) {
 				matched = true
 			}
 		}

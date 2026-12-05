@@ -61,7 +61,7 @@ func (k *kubeEnvironment) requireDevelopment(service string) {
 func (k *kubeEnvironment) sellerReview(seller, owner, email string, validity time.Duration) {
 	k.requireDevelopment("payment")
 	k.updateConfigMap(k.namespaces["business"], "payment-inputs", func(data map[string]string) map[string]string {
-		out, changed := mergeSellerReview([]byte(data[reviewsKey]), seller, owner, email, time.Now(), validity)
+		out, changed := mergeSellerReview([]byte(data[reviewsKey]), seller, owner, email, time.Now(), validity, 0)
 		if !changed {
 			return nil
 		}

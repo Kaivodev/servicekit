@@ -98,7 +98,8 @@ func TestPreparedApproverDeclarations(t *testing.T) {
 			priv, err := x509.ParseECPrivateKey(key.Key)
 			check(err)
 			fingerprints[str(decl, "iam_user_id")] = spkiFingerprint(&priv.PublicKey)
-			return encoded([]object{{"key_id": id(), "spki_sha256": spkiFingerprint(&priv.PublicKey)}})
+			decl["key_id"], decl["spki_sha256"] = id(), spkiFingerprint(&priv.PublicKey)
+			return encoded([]object{decl})
 		}
 		registered = append(registered, args[1])
 		decl["credential_id_sha256"] = fmt.Sprintf("%x", sha256.Sum256(standard(str(decl, "credential_id"))))

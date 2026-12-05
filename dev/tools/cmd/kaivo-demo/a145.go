@@ -615,7 +615,7 @@ func (t tradeRun) refuseSignature(person, aid string, code int, digest []byte) {
 	d.login(person)
 	path := assertionPath(aid)
 	require(refusedWrite(path, code, func() {
-		d.browser(person).write("refusal/"+aid+"/"+person, path, func() object { return object{"assertion": d.assert(person, digest)} })
+		d.browser(person).write("refusal/"+aid+"/"+person, path, func() object { return object{"assertion": d.assert(d.approvalSigner("payment", person), digest)} })
 	}), "unexpected forced-close assertion acceptance")
 	r := t.approvalDetail(aid)
 	records, present := r["approvals"]

@@ -246,6 +246,8 @@ func TestResumeMD5ChannelSetup(t *testing.T) {
 				d.put("step/setup/"+step, result{Name: step, Status: "ok"})
 			}
 			d.put("uuid/channel", "original")
+			_, witness := completedChannelWitness(d, md5Channel)
+			d.demoEnvironment = ledgerOwnerFixture{d.demoEnvironment, witness.owner}
 			d.put("seller-account", "seller")
 			d.put("trade-ref", "existing-ref")
 			d.put("trade-digest", "existing-digest")

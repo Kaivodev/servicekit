@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -223,24 +224,24 @@ func (proposer *browser) approve(label, owner, path, assertPath string, body obj
 func (d *driver) approveExisting(label, owner, requesterID, assertPath string, r object) object {
 	digest := challenge(owner, requesterID, r)
 	aid := str(obj(r["approval_request"]), "id")
-	credentials := map[string]string{}
+	credentials := map[string][]string{}
 	// Existing manual reviews may include a registered reviewer from a different
 	// session. Reconciliation independently verifies both signatures at issuance.
 	if obj(r["material"])["kind"] == "seller_refund" {
 		for _, item := range approvalRecords(r) {
 			record := obj(item)
-			credentials[str(record, "approver_id")] = str(obj(record["assertion"]), "credential_id")
+			credentials[str(record, "approver_id")] = []string{str(obj(record["assertion"]), "credential_id")}
 		}
 	}
 	for _, person := range approvers {
-		credentials[d.key("person/"+person)] = b64.EncodeToString(d.credential(person).ID)
+		credentials[d.key("person/"+person)] = d.approvalCredentialIDs(owner, person)
 	}
 	for _, person := range approvers {
 		if len(approvalRecords(r)) == 2 || signedBy(r, d.key("person/"+person)) {
 			continue
 		}
 		d.login(person)
-		r = d.browser(person).write(label+"/"+person, assertPath+"/approvals/"+aid+"/assertions", func() object { return object{"assertion": d.assert(person, digest)} })
+		r = d.browser(person).writeApprovalAssertion(owner, label+"/"+person, assertPath+"/approvals/"+aid+"/assertions", digest)
 		if nested, ok := r["approval"].(object); ok {
 			r = nested
 		}
@@ -252,7 +253,7 @@ func (d *driver) approveExisting(label, owner, requesterID, assertPath string, r
 	for _, v := range records {
 		record := obj(v)
 		person := str(record, "approver_id")
-		if credential, ok := credentials[person]; ok && obj(record["assertion"])["credential_id"] == credential && record["request_id"] == aid {
+		if slices.Contains(credentials[person], str(obj(record["assertion"]), "credential_id")) && record["request_id"] == aid {
 			verified[person] = true
 		}
 	}
@@ -267,6 +268,43 @@ func (d *driver) approveExisting(label, owner, requesterID, assertPath string, r
 	d.evidence("approval_id", aid)
 	d.evidence("request_digest", b64.EncodeToString(digest))
 	return obj(r["material"])
+}
+
+// Replay an outstanding vote with its original key and bytes first. After a
+// definitive denial of a retired credential, the successor signs the same digest
+// under a distinct idempotency key.
+func (b *browser) writeApprovalAssertion(owner, label, path string, digest []byte) object {
+	d := b.d
+	names := d.approvalSigners(owner, b.name)
+	active := names[len(names)-1]
+	prefix := "write/" + d.scope + "/"
+	if owner == "backend" {
+		prefix = "ingress/" + d.scope + "/"
+	}
+	write := func(signer string) object {
+		attempt := label + strings.TrimPrefix(signer, b.name)
+		body := func() object { return object{"assertion": d.assert(signer, digest)} }
+		if owner == "backend" {
+			vote := d.ingressBody(attempt, body)
+			return obj(b.registryExchange("POST", path, d.key(d.scope+"/"+attempt), vote, nil, ""))
+		}
+		return b.write(attempt, path, body)
+	}
+	for _, signer := range slices.Backward(names) {
+		attempt := label + strings.TrimPrefix(signer, b.name)
+		if d.data[prefix+attempt+"/body"] == nil {
+			continue
+		}
+		if signer == active {
+			break
+		}
+		var r object
+		if !refusedWrite(path, 403, func() { r = write(signer) }) {
+			return r
+		}
+		break
+	}
+	return write(active)
 }
 
 // Check fresh HTTP responses before a write result can be checkpointed.

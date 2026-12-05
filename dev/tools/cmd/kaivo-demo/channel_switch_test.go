@@ -61,6 +61,8 @@ func testSetupChannelSwitch(t *testing.T, family string) {
 		pkg["package_sha256"] = hex.EncodeToString(packageDigest(str(pkg, "code")))
 	}
 	checkpointV3Channel(d, family)
+	queryDigest, witness := completedChannelWitness(d, family)
+	witness.rows["attestations"][0]["valid_until"] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	check(atomic(filepath.Join(root, "env/payment.env"), nil))
 	for _, role := range []string{"trade", "verification"} {
 		check(atomic(filepath.Join(root, "inputs", "upstream-gateway-"+role, "gateway.toml"), []byte(testGatewayCaps+`development_hosts=["127.0.0.1:9080"]`)))
@@ -98,6 +100,9 @@ func testSetupChannelSwitch(t *testing.T, family string) {
 		d.put("hash/"+p.code, hex.EncodeToString(packageDigest(p.code)))
 		ref := side + "-ref"
 		digest := b64.EncodeToString(bytes.Repeat([]byte{side[0]}, 32))
+		if side == "query" || family == epayChannel {
+			digest = queryDigest
+		}
 		d.put(channelKey(family, side+"-digest"), digest)
 		d.put(channelKey(family, side+"-ref"), ref)
 		replacements[p.code] = object{"config_json": accountConfigJSON(values), "credentials_ref": ref, "credentials_sha256": digest}
@@ -239,7 +244,7 @@ func testSetupChannelSwitch(t *testing.T, family string) {
 	run := func() {
 		// Start a new driver each time to exercise on-disk checkpoints and reports.
 		driver := newDriver(root, repo, "setup")
-		driver.demoEnvironment = tlsPluginPortal{driver.demoEnvironment, srv.Client()}
+		driver.demoEnvironment = tlsPluginPortal{ledgerOwnerFixture{driver.demoEnvironment, witness.owner}, srv.Client()}
 		addr := strings.TrimPrefix(srv.URL, "https://")
 		for _, name := range append([]string{"operations"}, approvers...) {
 			b := driver.browser(name)
@@ -261,6 +266,9 @@ func testSetupChannelSwitch(t *testing.T, family string) {
 		expected = append(expected, pVerify.plugins)
 	}
 	expected = append(expected, "/verification/accounts/requests", pVerify.enables+"/requests")
+	if !slices.Equal(witness.mutations, []string{"attestations/register"}) {
+		t.Fatal("expected one renewal across channel setup retries", witness.mutations)
+	}
 	if !slices.Equal(writes, expected) || len(writes) != n {
 		t.Fatalf("writes %v, want %v, including zero on final run", writes, expected)
 	}

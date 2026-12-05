@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"regexp"
 	"slices"
@@ -53,6 +54,9 @@ func (b *browser) registryExchange(method, path, key string, body object, comman
 			if namedRegistryCode.MatchString(value) {
 				code = value
 			}
+		}
+		if code == "403" {
+			panic(failure{reason: fmt.Sprintf("%s returned HTTP %d, code %s", label, status, code), method: method, path: path, httpStatus: status, businessCode: 403})
 		}
 		stop("%s returned HTTP %d, code %s", label, status, code)
 	}
@@ -189,8 +193,7 @@ func (d *driver) ingressApproval(label string, build func() object, afterFirst f
 	for i, person := range approvers {
 		d.login(person)
 		voteLabel := label + "/" + person
-		assertion := d.ingressBody(voteLabel, func() object { return object{"assertion": d.assert(person, digest)} })
-		r = obj(d.browser(person).registryExchange("POST", domainsPath+"/approvals/"+aid+"/assertions", d.key(d.scope+"/"+voteLabel), assertion, nil, ""))
+		r = d.browser(person).writeApprovalAssertion("backend", voteLabel, domainsPath+"/approvals/"+aid+"/assertions", digest)
 		require(r["approval_request_id"] == aid && bytes.Equal(ingressDigest(r, body, actor, kind), digest), "approval request changed between votes")
 		votes := approvalRecords(r)
 		require(len(votes) == i+1, "incorrect backend vote count")

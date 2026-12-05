@@ -430,28 +430,48 @@ class Configuration(unittest.TestCase):
 import base64, hashlib, json, os, subprocess, sys
 from pathlib import Path
 service = Path(sys.argv[0]).name
-assert os.environ["AIPAY_" + service.upper() + "_APPROVERS_DATABASE_URL"] == service + "-owner"
 assert "AIPAY_DATABASE_URL" not in os.environ
-assert sys.argv[1] == "approvers"
-db = Path(service + "-fixture.json")
+if service == "reconciliation":
+    command, kind, action, flag, filename = sys.argv[1:]
+    assert command == "registry" and kind in ("approvers", "dispute-approvers") and flag == "--file"
+    assert os.environ["AIPAY_RECONCILIATION_REGISTRY_DATABASE_URL"] == "reconciliation-owner"
+    registry = service + "-" + kind
+else:
+    command, action, *files = sys.argv[1:]
+    assert command == "approvers" and len(files) == (1 if action == "register" else 0)
+    assert os.environ["AIPAY_" + service.upper() + "_APPROVERS_DATABASE_URL"] == service + "-owner"
+    filename = files[0] if files else None
+    registry = service
+db = Path(registry + "-fixture.json")
 rows = json.loads(db.read_bytes()) if db.exists() else []
-if sys.argv[2:] == ["list"]:
+decl = json.loads(Path(filename).read_bytes()) if filename else None
+if action == "list":
+    with open("listed-owners", "a") as log:
+        print(registry, file=log)
+    if service == "reconciliation":
+        assert set(decl) == {"id"}
+        rows = [r for r in rows if r["id"] == decl["id"]]
     print(json.dumps(rows))
 else:
-    assert sys.argv[2] == "register" and len(sys.argv) == 4
-    decl = json.loads(Path(sys.argv[3]).read_bytes())
-    if service == "backend":
+    assert action == "register"
+    if service in ("backend", "payment"):
         assert set(decl) == set("approver_id iam_user_id rp_id credential_id public_key_cose valid_from valid_until".split())
         assert decl["rp_id"] == "ops.example.test"
         assert len(base64.b64decode(decl["public_key_cose"], validate=True)) == 77
-        name = Path(sys.argv[3]).stem.removeprefix("backend-")
+        name = Path(filename).stem.removeprefix(service + "-")
         state = json.loads(Path("state.json").read_bytes())
         cred = state["authenticator/" + name]
         assert cred["ID"] == decl["credential_id"] and state["user/" + name] == decl["iam_user_id"]
         assert state["uuid/person/" + name] == decl["approver_id"]
         pub = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
                                       input=base64.b64decode(cred["Key"]))
-        row = {**decl, "spki_sha256": hashlib.sha256(pub).hexdigest(), "key_id": name}
+        key_id = name if service == "backend" else f"019abcde-0000-7000-9000-00000000000{name[-1]}"
+        row = {**decl, "spki_sha256": hashlib.sha256(pub).hexdigest(), "key_id": key_id}
+    elif service == "reconciliation":
+        row = {k: decl[k] for k in ("id", "person_id", "iam_user_id", "rp_id", "valid_from", "valid_until", "initial_sign_count")}
+        for key in ("credential_id", "public_key"):
+            row[key + "_sha256"] = hashlib.sha256(base64.b64decode(decl[key], validate=True)).hexdigest()
+        assert all(r["id"] != row["id"] for r in rows)
     else:
         def digest(field):
             return hashlib.sha256(base64.urlsafe_b64decode(decl[field] + "===")).hexdigest()
@@ -460,7 +480,7 @@ else:
     db.write_text(json.dumps(rows))
     print(json.dumps([row]))
 """
-            for service in ("backend", "ledger"):
+            for service in ("backend", "ledger", "payment", "reconciliation"):
                 exe = root / "bin" / service
                 exe.write_text(fake)
                 exe.chmod(0o700)
@@ -476,7 +496,8 @@ else:
                     state["step/setup/审批登记 " + name] = {"status": "ok"}
             cfg.dump(root / "demo/state.json", state)
             setup = [driver, root, cfg.LIBRARY, "setup", "registry"]
-            for pool, managed in ((False, False), (False, True), (True, True)):
+            listed = root / "demo/listed-owners"
+            for pool, managed in ((False, False), (False, True), (True, False), (True, True)):
                 backend["AIPAY_TELEGRAM_MANAGED"] = str(managed).lower()
                 if pool:
                     # The driver reads the pool file named in backend.env, as backend does.
@@ -487,8 +508,13 @@ else:
                                                      {"host": "pay.aipay.test", "kind": "cashier", "serial": 1, "edge": "main", "initial_weight": 100}]})
                     backend["AIPAY_INGRESS_DOMAIN_POOL_FILE"] = str(pool_file)
                 cfg.save_env(root / "env/backend.env", backend)
+                listed.write_text("")
                 subprocess.run(setup, cwd=root, env=os.environ | {"AIPAY_DEMO_TARGET": "native"},
                                check=True, stdout=subprocess.PIPE)
+                owners = {"payment", "ledger", "reconciliation-approvers", "reconciliation-dispute-approvers"}
+                if pool or managed:
+                    owners.add("backend")
+                self.assertEqual(set(listed.read_text().splitlines()), owners)
                 fixture = root / "demo/backend-fixture.json"
                 self.assertEqual(fixture.exists(), pool or managed)
                 if pool or managed:

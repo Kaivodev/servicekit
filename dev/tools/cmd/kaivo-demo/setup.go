@@ -2,9 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/ecdsa"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"io/fs"
@@ -12,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 )
 
 var approvers = []string{"approver1", "approver2"}
@@ -132,69 +129,24 @@ func (d *driver) issueInvitation(req invitationRequest, submit func(admin, path 
 
 func (d *driver) registration() {
 	for _, n := range approvers {
-		d.step("审批登记 "+n, func() {
-			key := d.credential(n)
-			person, user := d.key("person/"+n), d.required("user/"+n)
-			paymentKey, from, until := d.registerApprovalKey("payment", n)
-			for _, registry := range []string{"approvers", "dispute-approvers"} {
-				kid := d.key(n + "/reconciliation")
-				if registry == "dispute-approvers" {
-					kid = paymentKey
-				}
-				decl := object{"id": kid, "person_id": person, "iam_user_id": user, "credential_id": key.ID, "public_key": key.cose(), "rp_id": d.origins.rpID(), "valid_from": from, "valid_until": until, "initial_sign_count": key.Count, "ceremony": "demo-" + n}
-				d.registry(registry, kid, decl)
-			}
-			d.evidence("payment_key_id", paymentKey)
+		d.registrationStep("审批登记 "+n, func() {
+			payment := d.registerApprovalKey("payment", n)
+			d.registerApprovalKey("reconciliation", n)
+			d.registerDisputeKey(n, payment)
 		})
 	}
 	k, _ := d.demoEnvironment.(*kubeEnvironment)
 	if d.poolPublicAddr != "" || d.managedTelegram || k != nil && k.backendApprovers {
 		for _, n := range approvers {
 			d.liveStep("Backend 审批登记 "+n, func() {
-				kid, _, _ := d.registerApprovalKey("backend", n)
-				d.evidence("backend_key_id", kid)
+				row := d.registerApprovalKey("backend", n)
+				d.evidence("backend_key_id", str(row, "key_id"))
 			})
 		}
 	}
 	for _, n := range []string{"approver1", "approver2", "approver3"} {
 		d.liveStep("Register ledger "+n, func() { d.registerLedgerApprover(n) })
 	}
-}
-
-// Payment and backend accept the same offline COSE declaration.
-func (d *driver) registerApprovalKey(service, n string) (string, string, string) {
-	dbvar := "AIPAY_" + strings.ToUpper(service) + "_APPROVERS_DATABASE_URL"
-	key := d.credential(n)
-	person, user := d.key("person/"+n), d.required("user/"+n)
-	from := d.value("registry-start", func() string { return time.Now().Add(-time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339) })
-	start, e := time.Parse(time.RFC3339, from)
-	check(e)
-	end := start.Add(d.validity)
-	until := end.Format(time.RFC3339)
-	p := d.declaration(service+"-"+n, object{"approver_id": person, "iam_user_id": user, "credential_id": key.ID, "rp_id": d.origins.rpID(), "public_key_cose": key.cose(), "valid_from": from, "valid_until": until})
-	var entries []object
-	decode(d.owner(service, dbvar, "approvers", "list"), &entries)
-	private, e := x509.ParseECPrivateKey(key.Key)
-	check(e)
-	fingerprint := spkiFingerprint(&private.PublicKey)
-	var active object
-	for _, r := range entries {
-		if r["approver_id"] == person && r["iam_user_id"] == user && r["spki_sha256"] == fingerprint && r["revoked_at"] == nil {
-			active = r
-		}
-	}
-	if active == nil {
-		decode(d.owner(service, dbvar, "approvers", "register", p), &entries)
-		require(len(entries) == 1 && entries[0]["spki_sha256"] == fingerprint, service+" registrar fingerprint mismatch")
-		active = entries[0]
-	}
-	if service == "backend" {
-		require(active["rp_id"] == d.origins.rpID() && active["approver_id"] == person && active["iam_user_id"] == user &&
-			active["revoked_at"] == nil && sameInstant(active["valid_from"], from) && sameInstant(active["valid_until"], until),
-			"backend registrar declaration mismatch")
-		require(time.Now().Before(end), "backend approver registration expired")
-	}
-	return str(active, "key_id"), from, until
 }
 
 func (d *driver) registerLedgerApprover(n string) {
@@ -225,40 +177,6 @@ func (d *driver) registerLedgerApprover(n string) {
 		require(lookup() == kid, "ledger registrar did not activate the declared key")
 	}
 	d.evidence("ledger_key_id", kid)
-}
-func spkiFingerprint(k *ecdsa.PublicKey) string {
-	b, e := x509.MarshalPKIXPublicKey(k)
-	check(e)
-	return fmt.Sprintf("%x", sha256.Sum256(b))
-}
-func (d *driver) registry(kind, kid string, decl object) {
-	// list is also an audited owner ceremony. Recover a committed registration
-	// after a lost response only if the recorded bindings and fingerprints match.
-	env := "AIPAY_RECONCILIATION_REGISTRY_DATABASE_URL"
-	lookup := d.declaration("lookup-"+kid, object{"id": kid})
-	var rows []object
-	decode(d.owner("reconciliation", env, "registry", kind, "list", "--file", lookup), &rows)
-	if len(rows) == 0 {
-		p := d.declaration(kind+"-"+kid, decl)
-		decode(d.owner("reconciliation", env, "registry", kind, "register", "--file", p), &rows)
-	}
-	require(len(rows) == 1 && rows[0]["id"] == kid && rows[0]["revoked_at"] == nil, "registry record not active")
-	row := rows[0]
-	if kind == "attestations" {
-		for _, k := range []string{"credentials_sha256", "channel_id", "channel_code", "source", "witness"} {
-			require(row[k] == decl[k], "credential attestation mismatch")
-		}
-	} else {
-		for _, k := range []string{"person_id", "iam_user_id", "rp_id"} {
-			require(row[k] == decl[k], "approver identity mismatch")
-		}
-		for k, field := range map[string]string{"credential_id": "credential_id_sha256", "public_key": "public_key_sha256"} {
-			require(row[field] == fmt.Sprintf("%x", sha256.Sum256(decl[k].([]byte))), "authenticator fingerprint mismatch")
-		}
-	}
-	expiry, e := time.Parse(time.RFC3339Nano, str(row, "valid_until"))
-	check(e)
-	require(time.Now().Before(expiry), "registry record expired")
 }
 func (d *driver) upload(code string) object {
 	return d.uploadPackage(code, "")
