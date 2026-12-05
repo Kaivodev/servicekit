@@ -16,6 +16,7 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import telemetry
+import channel_accounts
 import processes
 import stack
 import deposit_scenario as fixture
@@ -237,6 +238,92 @@ class Configuration(unittest.TestCase):
                     self.assertEqual(cfg.read_env(path), {"AIPAY_RECONCILIATION_COVERAGE_VALIDITY": "4m"})
             finally:
                 os.chdir(cwd)
+
+    def test_native_reference_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "native"
+            for name in ("inputs/upstream-sim", "env", "handoff"):
+                (root / name).mkdir(mode=0o700, parents=True)
+            sim = root / "inputs/upstream-sim/config.json"
+            legacy = [dict(id="md5-demo", style="form-md5"), dict(id="epay-demo", style="epay-v1", pid=1001)]
+            cfg.dump(sim, {"accounts": legacy, "preserve": True})
+            mapping = "AIPAY_RECONCILIATION_PLUGIN_CHANNELS"
+            recon = root / "env/reconciliation.env"
+            cfg.save_env(recon, cfg.gateway_client_settings("upstream-gateway-verification") |
+                         {mapping: '{"epay_v1_verify":"epay_v1"}'})
+            callback = "AIPAY_PLUGIN_CALLBACK_URL"
+            origin = "https://localhost:18080"
+            payment = cfg.gateway_client_settings("upstream-gateway-trade") | {callback: origin + "/callback/{channel_code}"}
+            cfg.save_env(root / "env/payment.env", payment)
+            workspace = Path(tmp) / "sources"
+            fixtures = cfg.LIBRARY / "dev/tools/cmd/kaivo-demo/testdata/v4"
+            with patch.object(stack, "WORKSPACE", workspace), patch.object(stack, "request", return_value=None):
+                for style in ("epay-v2", "wechat-v3"):
+                    account_id = channel_accounts.ACCOUNTS[style]
+                    for role in ("trade", "verify"):
+                        folder = workspace / "upstream-gateway/plugins" / style / role
+                        folder.mkdir(parents=True)
+                        (folder / "manifest.json").write_bytes((fixtures / f"{style}-{role}.json").read_bytes())
+                    stack.channels_on(root, style)
+                    self.assertTrue((root / (style + ".enabled")).is_file())
+                    expected_path = "/callback/c/{callback_key}" if style == "wechat-v3" else "/callback/{channel_code}"
+                    self.assertEqual(cfg.read_env(root / "env/payment.env"), payment | {callback: origin + expected_path})
+                    configured = json.loads(sim.read_bytes())
+                    self.assertEqual(configured["accounts"][:2], legacy)
+                    self.assertTrue(configured["preserve"])
+                    account = configured["accounts"][-1]
+                    self.assertEqual((account["style"], account["id"]), (style, account_id))
+                    self.assertTrue(account["request_public_key_pem"] != account["query_public_key_pem"])
+                    if style == "wechat-v3":
+                        self.assertEqual(account["code_url_scheme"], "http")
+                        self.assertTrue(len(account["api_v3_key"]) == 32)
+                    else:
+                        self.assertEqual(account["pid"], 1002)
+                    directory = root / "handoff" / style
+                    self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                    for role, signer, public in (("trade", "merchant_private_key", "request_public_key_pem"),
+                                                 ("verify", "query_private_key", "query_public_key_pem")):
+                        path = directory / (role + ".json")
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                        values = json.loads(path.read_bytes())
+                        declarations = json.loads((fixtures / f"{style}-{role}.json").read_bytes())["credentials"]
+                        self.assertEqual(set(values), set(declarations))
+                        self.assertTrue(channel_accounts.public_key(values[signer]) == account[public])
+                        public_set = values[next(k for k in declarations if declarations[k] == "rsa-public-set")]
+                        self.assertTrue(r"\u000a" in public_set and r"\n" not in public_set)
+                        platform_keys = json.loads(public_set)
+                        self.assertTrue(platform_keys[account.get("upstream_serial_no", "primary")] ==
+                                        channel_accounts.public_key(account["upstream_private_key_pem"]))
+                        self.assertTrue(platform_keys[account.get("upstream_secondary_serial_no", "secondary")] ==
+                                        channel_accounts.public_key(account["upstream_secondary_private_key_pem"]))
+                    self.assertEqual(sim.stat().st_mode & 0o777, 0o600)
+                    code = style.replace("-", "_")
+                    self.assertEqual(json.loads(cfg.read_env(recon)[mapping])[code + "_verify"], code)
+                    with patch.object(channel_accounts, "private_key", side_effect=AssertionError("signer rotated")), \
+                         patch.object(channel_accounts, "dump", side_effect=AssertionError("credentials rewritten")):
+                        stack.channels_on(root, style)
+                # Running the older EPay V1 upgrade later must keep the account callback template.
+                with patch.object(stack, "verify"):
+                    sim_config = json.loads(sim.read_bytes())
+                    sim_config["accounts"][1] = cfg.new_epay_account()
+                    cfg.dump(sim, sim_config)
+                    stack.epay_on(root)
+                self.assertEqual(cfg.read_env(root / "env/payment.env")[callback], origin + "/callback/c/{callback_key}")
+                (root / "handoff/wechat-v3/verify.json").unlink()
+                before = sim.read_bytes()
+                with self.assertRaisesRegex(ValueError, "restore the original"):
+                    stack.channels_on(root, "wechat-v3")
+                self.assertTrue(sim.read_bytes() == before)
+
+    def test_reference_accounts_require_stopped_native_stack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(stack, "request", side_effect=lambda name, action: name == "backend"), \
+                 self.assertRaisesRegex(ValueError, "run down"):
+                stack.channels_on(root, "wechat-v3")
+            (root / "stack.env").touch()
+            with self.assertRaisesRegex(ValueError, "native stack"):
+                stack.channels_on(root, "epay-v2")
 
     def test_epay_upgrade_in_place(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -953,7 +1040,7 @@ else:
 
 class Transport(unittest.TestCase):
     def test_switch_and_injection(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cfg, "WORKSPACE", Path(tmp)):
             root = Path(tmp)
             for directory in ("env", "logs", "handoff", "inputs/iam"):
                 (root / directory).mkdir(parents=True)

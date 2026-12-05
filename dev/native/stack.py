@@ -19,6 +19,7 @@ from stack_config import (DEPOSIT_SERVICES, GATEWAYS, LIBRARY, OWNERS, SERVICES,
 from deposit_scenario import SPEC, generate
 from verify import epay_handoff, verify, verify_gateway_transport
 import telemetry
+from channel_accounts import ACCOUNTS, install_account
 from processes import health, request, service_env, services, start, stop, supervise, transport
 
 ROOT = STATE / "native"
@@ -166,9 +167,13 @@ def deposits(root, seller, finalized, spec=None, delay_collection=False):
     write(marker, "" if finalized is None else str(finalized))
 
 
-def change_mode(root, action, mode, endpoint=None):
+def require_stopped(action):
     if any(request(name, "pid") for name in (*telemetry.PROCESSES, "devtoken", "queue-redis", *DEPOSIT_SERVICES, *GATEWAYS, *SERVICES, "ledger-reader")):
         raise ValueError(f"run down before changing {action}")
+
+
+def change_mode(root, action, mode, endpoint=None):
+    require_stopped(action)
     if action == "telemetry":
         telemetry.configure(root, mode, endpoint)
     elif action == "transport":
@@ -192,6 +197,14 @@ def demo_config(root, domain_pool=False):
     if any(request(name, "pid") for name in services(root)):
         raise ValueError("run down before updating the native demo configuration")
     upgrade_demo(root, domain_pool=domain_pool)
+
+
+def wechat_callback_url(raw):
+    url = urlsplit(raw)
+    if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None or
+            "?" in raw or "#" in raw):
+        raise ValueError("WeChat requires a callback origin without user information, query or fragment")
+    return url._replace(path="/callback/c/{callback_key}").geturl()
 
 
 def epay_on(root):
@@ -231,7 +244,9 @@ def epay_on(root):
     # This also migrates the legacy "shared" field using the simulator's existing key.
     if previous != credential:
         dump(handoff, credential, mode=handoff.stat().st_mode & 0o777 if handoff.exists() else 0o600)
-    if url.path != "/callback/{channel_code}":
+    if (root / "wechat-v3.enabled").is_file():
+        payment[callback] = wechat_callback_url(payment[callback])
+    elif url.path != "/callback/{channel_code}":
         payment[callback] = url._replace(path="/callback/{channel_code}").geturl()
     if payment != old_payment:
         save_env(payment_path, payment, mode=payment_path.stat().st_mode & 0o777)
@@ -241,6 +256,41 @@ def epay_on(root):
     if recon != old_recon:
         save_env(recon_path, recon, mode=recon_path.stat().st_mode & 0o777)
     verify(root)
+
+
+def channels_on(root, style):
+    if (root / "stack.env").is_file():
+        raise ValueError("channels-on requires a native stack")
+    require_stopped("simulator accounts")
+    marker = root / (style + ".enabled")
+    if marker.is_symlink() or marker.exists() and not marker.is_file():
+        raise ValueError("invalid native channel marker")
+    for name, peer in GATEWAYS.items():
+        address, _ = gateway_client_keys(name)
+        if not read_env(root / "env" / (peer + ".env")).get(address):
+            raise ValueError("channels-on requires configured trade and verification gateways")
+    recon_path = root / "env/reconciliation.env"
+    recon = read_env(recon_path)
+    key = "AIPAY_RECONCILIATION_PLUGIN_CHANNELS"
+    mapping = json.loads(recon[key])
+    code = style.replace("-", "_")
+    if code + "_verify" in mapping and mapping[code + "_verify"] != code:
+        raise ValueError(f"conflicting verification mapping for {code}")
+    if style == "wechat-v3":
+        payment_path = root / "env/payment.env"
+        payment = read_env(payment_path)
+        callback = "AIPAY_PLUGIN_CALLBACK_URL"
+        template = wechat_callback_url(payment.get(callback, ""))
+    install_account(root, WORKSPACE / "upstream-gateway/plugins", style)
+    if style == "wechat-v3" and payment[callback] != template:
+        payment[callback] = template
+        save_env(payment_path, payment, mode=0o600)
+    if code + "_verify" not in mapping:
+        mapping[code + "_verify"] = code
+        recon[key] = json.dumps(mapping, separators=(",", ":"))
+        save_env(recon_path, recon, mode=0o600)
+    if not marker.is_file():
+        write(marker, "", mode=0o600)
 
 
 def main():
@@ -262,6 +312,8 @@ def main():
     coverage.add_argument("mode", choices=("file", "attestation", "status"))
     coverage.add_argument("--validity", metavar="DURATION", help="attestation lifetime (default 4m, range 1m to 26h)")
     sub.add_parser("epay-on", help="upgrade a stopped native gateway stack in place for the EPay demo")
+    sub.add_parser("channels-on", help="add a reference account to a stopped native simulator").add_argument(
+        "style", choices=ACCOUNTS)
     modes = sub.add_parser("telemetry").add_subparsers(dest="mode", required=True)
     modes.add_parser("on").add_argument("--endpoint")
     modes.add_parser("off")
@@ -367,6 +419,9 @@ def main():
             build(ROOT / "bin", args.workspace)
         elif args.action == "demo-config":
             demo_config(ROOT, args.domain_pool)
+        elif args.action == "channels-on":
+            channels_on(ROOT, args.style)
+            print("Verified native simulator account and private handoffs for " + args.style)
         elif args.action == "epay-on":
             epay_on(ROOT)
             print("Verified native EPay configuration")

@@ -50,7 +50,8 @@ func (d *driver) checkA144Environment(scenario string, startForwards func()) {
 		decode(d.input("inputs/upstream-sim/config.json"), &cfg)
 		require(cfg.Environment == "test" && cfg.Token != "", scenario+" requires the simulator test control API and a control token")
 		var pause listenerPause
-		if scenario == kQueryTransient && d.read(queryPauseKey, &pause) && time.Now().Before(pause.ResumeAt.Add(listenerResumeMargin)) {
+		base, _ := referenceScenario(scenario)
+		if base == kQueryTransient && d.read("listener-pause/"+scenario, &pause) && time.Now().Before(pause.ResumeAt.Add(listenerResumeMargin)) {
 			// The listener also serves the control API. This run already authenticated the pause.
 			return
 		}
@@ -59,7 +60,7 @@ func (d *driver) checkA144Environment(scenario string, startForwards func()) {
 		var next object
 		_, channel := scenarioOrder(scenario)
 		decode(d.sim("GET", "/__test/accounts/"+simulatorAccount(channel)+"/next-create", nil), &next)
-		switch scenario {
+		switch base {
 		case a144NotSent, a145NeverSent, a145LatePayment, a145Refusals, kQueryTransient, kLedgerCancelEvent, disputeReturn, disputePaidRelease, disputePaidRefund, disputePaidRace:
 			require(len(next) == 0, "the simulator account already has a pending create fault")
 		}

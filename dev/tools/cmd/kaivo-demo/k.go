@@ -7,7 +7,6 @@ import (
 )
 
 const (
-	queryPauseKey        = "listener-pause/" + kQueryTransient
 	listenerResumeMargin = 5 * time.Second
 )
 
@@ -32,7 +31,7 @@ func (d *driver) runKQueryTransient() {
 	}
 	created := t.step("Create the EPay order and keep its cashier link", func() {
 		reply := create()
-		link := str(reply, "payurl")
+		link := v1Instruction(reply)
 		d.cashier(link, false)
 		order, _, _, _ := t.readOrderRoute()
 		d.put("cashier/"+t.number, link)
@@ -42,18 +41,19 @@ func (d *driver) runKQueryTransient() {
 	})
 	t.order, t.link = str(created.Evidence, "order_id"), d.required("cashier/"+t.number)
 
+	pauseKey := "listener-pause/" + d.history.Scenario
 	var pause listenerPause
 	t.step("Pause the simulator listener for 60 seconds", func() {
-		if !d.read(queryPauseKey, &pause) {
+		if !d.read(pauseKey, &pause) {
 			const duration = time.Minute
 			d.sim("POST", "/__test/listener/pause", object{"duration_ms": duration.Milliseconds()})
 			pause.StartedAt = time.Now().UTC()
 			pause.ResumeAt = pause.StartedAt.Add(duration)
-			d.put(queryPauseKey, pause)
+			d.put(pauseKey, pause)
 		}
 		d.evidence("listener_pause", pause)
 	})
-	require(d.read(queryPauseKey, &pause), "missing listener pause times")
+	require(d.read(pauseKey, &pause), "missing listener pause times")
 	t.step("Check the unpaid order after a failed query", func() {
 		d.waitFor("an unavailable query during the listener pause", time.Until(pause.ResumeAt), func() bool {
 			pause.requireActive()
@@ -82,7 +82,7 @@ func (d *driver) runKQueryTransient() {
 	t.step("Repeat the merchant create during the pause", func() {
 		pause.requireActive()
 		reply := create()
-		d.requireSameCashier(t.link, str(reply, "payurl"))
+		d.requireSameCashier(t.link, v1Instruction(reply))
 		pause.requireActive()
 		d.evidence("matching_payurl_at", time.Now().UTC())
 	})

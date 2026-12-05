@@ -77,6 +77,37 @@ Keep ports 8080, 8081 and 8082 on Service `backend` and port 8025 on Service `ma
 
 Stop the stack, back up the databases, queue and entire private state directory, then move the old state directory out of the prepare target path. devcert reissues all identities each time. Pair the new stack with new databases, cache, queue and demo checkpoints. For a native stack, run `prepare`, `build --workspace` and `migrate` against an empty dedicated PostgreSQL instance. For Compose, rerun `prepare` and use a new Compose project name to create empty volumes (for example, add `-p aipay-ug4` to every command). `--add-missing-credentials` maintains only the older five-service stack. `demo-config` is only for stacks that already have the required identities and databases.
 
+### Native WeChat Pay v3 and EPay V2 reference packages
+
+Use either or both opt-ins on a prepared S8a native stack with the v4 gateways, payment `wip/s5-payment`, reconciliation `wip/s5-reconciliation`, and backend `wip/s6b-backend` or compatible revisions. Run from servicekit in the intended workspace. If the owner binaries introduce pending migrations, run `stack migrate` between build and startup. Keep `stack demo serve` running in a separate terminal during setup and the scenarios.
+
+```sh
+stack() { python3 -B dev/native/stack.py "$@"; }
+stack down
+stack channels-on wechat-v3
+stack channels-on epay-v2
+stack build --workspace
+stack up
+stack demo setup packages
+stack demo setup channels
+stack demo setup merchant
+stack demo run main-wechat-v3
+stack demo run main-epay-v2
+```
+
+Each `channels-on` installs one simulator account and separate trade and verification handoffs in `handoff/<style>/`. Handoff files have mode 0600 and their directories have mode 0700. The v4 manifests supply the credential names. Retrying checks the original signers. WeChat uses the simulator cashier URL as its QR payload. EPay V2 uses PID 1002 and an Alipay jump instruction.
+
+| Channel | Method | Amount in CNY minor units | Routing priority |
+| --- | --- | ---: | ---: |
+| sim_form_md5 | alipay | 1–100 | 1 |
+| epay_v1 | alipay | 101–10,000,000 | 1 |
+| wechat_v3 | wxpay | 301–310 | 0 |
+| epay_v2 | alipay | 311–320 | 0 |
+
+Payment prefers the lowest priority number among eligible channels. The new scenarios request 3.01 CNY on WeChat or 3.11 CNY on EPay V2 and verify the bound account. The unqualified `main` still requests 2.00 CNY on EPay V1.
+
+WeChat opt-in changes payment's stack-wide callback template to `/callback/c/{callback_key}` on the configured backend origin. The origin must have no query or fragment. For WeChat, payment appends the platform order UUID. New content-routed orders use the account key alone. Backend continues to serve previously issued channel-code URLs. The merchant setup phase applies for, reviews and enables `wxpay` for both existing demo applications. EPay V2 uses their Alipay access. [Scenario commands and evidence](demo.md#native-reference-channel-scenarios)
+
 ### Upgrading an existing stack to UG-7
 
 A native gateway stack with form-md5 already configured can reuse its database, seller and `demo/state.json` during an in-place upgrade. Run the commands from the servicekit root in the target stack's workspace. Check that it contains the driver and controller for this round and that the sibling upstream-sim source supports `query_addtime_backdate_seconds`. Keep `stack.py demo serve` running in a separate terminal.
@@ -268,7 +299,7 @@ Use a fresh staging gateway deployment or one whose service owners have migrated
 | `reconciliation-config/AIPAY_RECONCILIATION_UPSTREAM_GATEWAY_ADDRESS` | `upstream-gateway-verification.kaivo-reconciliation.svc:9108` |
 | `reconciliation-config/AIPAY_RECONCILIATION_PLUGIN_CHANNELS` | `{"sim_form_md5_verify":"sim_form_md5","epay_v1_verify":"epay_v1"}` |
 | `payment-config/AIPAY_PLUGIN_CALLBACK_URL` | `http://backend.kaivo-business.svc:8080/callback/{channel_code}`. Payment expands the path per order. The simulator sends GET to `/callback/epay_v1` and POST to `/callback/sim_form_md5`. |
-| `payment-config/AIPAY_PLUGIN_INSTRUCTION_TTL` | Defaults to `10m`. Payment accepts 1s–24h at microsecond precision and supplies the instruction deadline. Both EPay accounts store `unpaid_timeout_seconds` as a decimal string. V3 counts from creation and uses the rounded-up TTL plus 3600 (default `"4200"`). V4 counts from the deadline and uses `"3600"`, validated against each package’s integer declaration. |
+| `payment-config/AIPAY_PLUGIN_INSTRUCTION_TTL` | Defaults to `10m`. Payment accepts 1s–24h at microsecond precision and supplies the instruction deadline. Both EPay V1 accounts store `unpaid_timeout_seconds` as a decimal string. V3 counts from creation and uses the rounded-up TTL plus 3600 (default `"4200"`). V4 counts from the deadline and uses `"3600"`, validated against each package’s integer declaration. |
 
 Setup and scenarios require both deployed gateway addresses. The overlay uses upstream-gateway v0.8.0, which migrates in a separate owner Job and runs as an application role, payment `c65983b` or later and reconciliation `0ce1baa` or later. Earlier builds reject the simulator's http cashier link in gateway mode, so orders stay unknown or are never released. Mount a projected ServiceAccount token for each caller with audience `kaivo:upstream-gateway-trade` or `kaivo:upstream-gateway-verification`, respectively. The two gateways verify issuer, audience and caller identity on plaintext gRPC. Allow DNS and development-only private HTTP from both roles to `http://upstream-sim.kaivo-sim.svc.cluster.local:9080`, and simulator callbacks to backend. Keep `AIPAY_PLUGIN_TEST_ONLY_ALLOW_HTTP=true` on payment, `AIPAY_RECONCILIATION_VERIFICATION_ALLOW_HTTP=on` on reconciliation and `AIPAY_EPAY_TEST_ONLY_ALLOW_HTTP_CASHIER=true` on the development backend. In gateway mode the payment and reconciliation switches only admit http payment links in upstream results. Channel setup registers the simulator Pod IPs for callbacks.
 
@@ -465,7 +496,7 @@ stack demo run refund-insufficient
 - `ledger-approvals-inbox` checks all three approval sources, enters ledger read-only mode, verifies four pending ledger request kinds, then exits and executes them. The USD policy advances one version at the same threshold. It requires the native development stack and the staff and approver registry setup. It can be rerun: each run uses a fresh scope, executes a leftover pending USD policy request of its own first (or stops before any write if it cannot), and picks carryover units not yet executed in the period. If a run fails or is killed inside the read-only episode, the failure cleanup or the next run exits the `dev_drill:inbox` episode through a two-person exit.
 - main, duplicates, dispute, seller-offline, bot-notices, statement, archived-work and cancel create 2.00 CNY orders. This round's refund and late-payment scenarios use form-md5 checkout and 1.00 CNY per order. Refunds initiated by merchant V2, a dispute ruling or platform operations share the same seller evidence, two-person review, independent authorization and ledger settlement process. The report records each original order's actual channel.
 - `manual-refund` verifies rejection of the first evidence version after release, approval of the second and a 404 from the seller listener for the platform review route. `manual-refund-failure` verifies that a pre-release failure authorization restores the original escrow and normal release follows. `late-payment` pays only after platform cancellation and closes the case after an active query and two signatures on the evidence. Run `refund-insufficient` separately. Its report records the required N and the merchant's available balance.
-- For both EPay roles, the creation-relative interval T is the configured v3 timeout, or the v4 margin plus the rounded-up instruction TTL. The default 10 minutes gives T=4200 seconds for either ABI. Before closing an order, cancel backdates only the create time in the original order's query response by T+120 seconds. Returning unpaid escrow requires two independent observations at least 5 seconds apart. A late payment can still be made at the cashier after the first observation.
+- For both EPay V1 roles, the creation-relative interval T is the configured v3 timeout, or the v4 margin plus the rounded-up instruction TTL. The default 10 minutes gives T=4200 seconds for either ABI. Before closing an order, cancel backdates only the create time in the original order's query response by T+120 seconds. Returning unpaid escrow requires two independent observations at least 5 seconds apart. A late payment can still be made at the cashier after the first observation.
 - All four round 11 scenarios passed on the native process stack on 2026-11-24. See the [validation record](#2026-11-24-round-11-demo-validation). The seller scenario toggles the channel for that amount. The notification scenario binds the demo merchant group. The archive scenario waits through payment's actual retry backoff. Use `AIPAY_DEMO_ARCHIVE_WAIT=0s` to check immediately and resume later. The statement scenario prefers existing files. A new stack may have to wait until the next midnight in UTC+8. See [steps and evidence](demo.md#round-11-run-requirements).
 - The 2026-11-22 dispute refund record covers the earlier automatic refund flow. Stack validation of the current manual refund scenarios is pending. The post-release scenario also registers a dispute through the platform. If registration fails, the report captures the state at failure. Rerunning the same scenario reuses the original order and signed material.
 - `demo run SCENARIO -o FILE` updates the report after each step and retains the evidence and error on failure. A `.json` file gets JSON. Other filenames get Markdown. Both default scenario reports are still in `demo/reports/`.

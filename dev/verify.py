@@ -99,8 +99,14 @@ def verify(root):
             check(urlsplit(backend.get(prefix + "WEBHOOK_URL", "")).path == route, "mock webhook path mismatch")
         check(backend.get("AIPAY_TELEGRAM_API_BASE_URL") == "http://127.0.0.1:9081", "expected local Bot API fixture")
     payment_env = read_env(root / "env/payment.env")
-    check(urlsplit(payment_env["AIPAY_PLUGIN_CALLBACK_URL"]).path == "/callback/{channel_code}"
-          and payment_env["AIPAY_PLUGIN_CALLBACK_URL"].count("{channel_code}") == 1, "invalid callback template")
+    callback = payment_env["AIPAY_PLUGIN_CALLBACK_URL"]
+    if (root / "wechat-v3.enabled").is_file():
+        url = urlsplit(callback)
+        check(url.scheme in ("http", "https") and url.hostname and url.username is None and
+              callback == f"{url.scheme}://{url.netloc}/callback/c/{{callback_key}}", "invalid WeChat callback template")
+    else:
+        check(urlsplit(callback).path == "/callback/{channel_code}" and callback.count("{channel_code}") == 1,
+              "invalid callback template")
     channels = json.loads(read_env(root / "env/reconciliation.env")["AIPAY_RECONCILIATION_PLUGIN_CHANNELS"])
     check(all(channels.get(code + "_verify") == code for code in ("sim_form_md5", "epay_v1")),
           "missing verification plugin mapping")

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -102,6 +103,7 @@ func executeContext(ctx context.Context, args []string) (err error) {
 	if action == "smoke" {
 		require(len(args) == 3 || target == "--new", "usage: kaivo-demo STATE SERVICEKIT smoke [--new] [-o FILE]")
 	}
+	base, reference := referenceScenario(target)
 	funding := mode == "k8s" && (target == "deposits" || target == "deposit")
 	scope := action
 	if action == "run" {
@@ -111,7 +113,13 @@ func executeContext(ctx context.Context, args []string) (err error) {
 		if target == domainPoolScenario {
 			require(mode == "native", "domain-pool requires the native development stack")
 		}
-		require(scenarios[target] != nil || funding || mode == "k8s" && localCapability(target), "unknown scenario")
+		if reference != "" {
+			require(mode == "native", target+" requires the native process stack")
+			_, err := os.Stat(filepath.Join(root, "stack.env"))
+			require(os.IsNotExist(err), target+" requires the native process stack")
+			require(reference != epayV2Channel || base != "cancel", "EPay V2 queries a closed unpaid order as pending and declares no inferred close")
+		}
+		require(scenarios[base] != nil || funding || mode == "k8s" && localCapability(target), "unknown scenario")
 		scope = target
 	} else if action == "setup" && target == liveOffPhase {
 		scope = liveOffPhase
@@ -209,7 +217,14 @@ func executeContext(ctx context.Context, args []string) (err error) {
 				require(os.IsNotExist(err), target+" requires the native process stack")
 				require(d.env("ledger")["AIPAY_ENVIRONMENT"] == "development", target+" requires AIPAY_ENVIRONMENT=development for ledger")
 			}
-			if target == a144NotSent || target == a144NotFound || isA145Scenario(target) || target == kQueryTransient || target == kLedgerCancelEvent || target == disputeReturn || isDisputePaidScenario(target) {
+			if reference != "" {
+				require(slices.Contains(d.selectedChannels(), reference), "enable the simulator first with channels-on "+strings.ReplaceAll(reference, "_", "-"))
+				require(d.data["step/setup/"+channelStepName(reference, verificationEnableStep)] != nil, "run demo setup channels before "+target)
+				if reference == wechatChannel {
+					require(d.data["step/setup/"+merchantActivationStep+"/wxpay"] != nil, "run demo setup merchant to approve wxpay access")
+				}
+			}
+			if target == a144NotSent || target == a144NotFound || isA145Scenario(target) || base == kQueryTransient || target == kLedgerCancelEvent || target == disputeReturn || isDisputePaidScenario(target) {
 				d.checkA144Environment(target, startForwards)
 			}
 			if localCapability(target) {
@@ -270,7 +285,8 @@ func executeContext(ctx context.Context, args []string) (err error) {
 var rerunTagPattern = regexp.MustCompile(`^[a-z0-9]{1,8}$`)
 
 func repeatable(s string) bool {
-	switch s {
+	base, _ := referenceScenario(s)
+	switch base {
 	case "main", "cancel", "refund-before-release", "refund-after-release", "dispute",
 		"dispute-refund-before-release", "dispute-refund-after-release", disputePaidRelease, disputePaidRefund,
 		"manual-refund", "manual-refund-failure", "late-payment":

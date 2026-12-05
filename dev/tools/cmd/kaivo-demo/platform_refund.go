@@ -47,8 +47,8 @@ func (t tradeRun) platformRefund(branch string) string {
 }
 
 func (t tradeRun) noUpstreamRefund() {
-	calls := t.d.facts("payment", "上游退款调用", `SELECT operation FROM payment_plugin_executions WHERE order_id=$1 AND operation IN ('refund','query_refund')
-		UNION ALL SELECT operation FROM payment_gateway_executions WHERE order_id=$1 AND operation IN ('refund','query_refund')`, t.order)
+	calls := t.d.facts("payment", "上游退款调用", `SELECT operation FROM payment_plugin_executions WHERE order_id=$1 AND operation IN ('refund','create_refund','query_refund')
+		UNION ALL SELECT operation FROM payment_gateway_executions WHERE order_id=$1 AND operation IN ('refund','create_refund','query_refund')`, t.order)
 	require(len(calls) == 0, "unexpected upstream refund operation")
 }
 

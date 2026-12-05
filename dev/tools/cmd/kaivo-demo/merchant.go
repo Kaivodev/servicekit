@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -358,11 +359,27 @@ func (d *driver) merchant() {
 			}
 		})
 	}
-	d.step("商户收款申请", func() {
+	d.merchantAccess("alipay")
+	if slices.Contains(d.selectedChannels(), wechatChannel) {
+		d.merchantAccess("wxpay")
+	}
+}
+
+func (d *driver) merchantAccess(method string) {
+	key := func(label string) string {
+		if method == "wxpay" {
+			return label + "/wxpay"
+		}
+		return label
+	}
+	d.step(key("商户收款申请"), func() {
+		if method == "wxpay" {
+			d.refreshMerchantSession("wxpay-access")
+		}
 		app1, app2 := d.required("app/v1"), d.required("app/v2")
 		var cmd string
-		if !d.read("access-submit-pending", &cmd) {
-			prompt := d.bot("form/resume/"+id(), "/access_apply")
+		if !d.read(key("access-submit-pending"), &cmd) {
+			prompt := d.bot(key("form/resume/"+id()), "/access_apply")
 			for i := 0; !strings.Contains(prompt, "确认 /access_submit"); i++ {
 				require(i < 9, "unexpected number of access form prompts")
 				revision := capture(`/access_next ([0-9]+) <内容>`, prompt)
@@ -371,7 +388,7 @@ func (d *driver) merchant() {
 				case strings.HasPrefix(prompt, "请输入业务 ID"):
 					input = d.required("business") + " " + d.required("ownership")
 				case strings.HasPrefix(prompt, "请输入支付方式"):
-					input = "alipay 0"
+					input = method + " 0"
 				case strings.HasPrefix(prompt, "请输入业务名称"):
 					input = "Kaivo Demo"
 				case strings.HasPrefix(prompt, "请输入商品"):
@@ -385,24 +402,24 @@ func (d *driver) merchant() {
 				default:
 					stop("unknown merchant access prompt")
 				}
-				prompt = d.bot("form/next/"+revision, "/access_next "+revision+" "+input)
+				prompt = d.bot(key("form/next/"+revision), "/access_next "+revision+" "+input)
 			}
 			cmd = capture(`确认 (/access_submit [0-9]+ [0-9a-f-]+)`, prompt)
-			d.put("access-submit-pending", cmd)
+			d.put(key("access-submit-pending"), cmd)
 		}
-		s := d.bot("submit/"+strings.Fields(cmd)[1], cmd)
-		d.put("access", capture("^("+uuidPattern+") ·", s))
+		s := d.bot(key("submit/"+strings.Fields(cmd)[1]), cmd)
+		d.put(key("access"), capture("^("+uuidPattern+") ·", s))
 	})
-	d.step(merchantActivationStep, func() {
+	d.step(key(merchantActivationStep), func() {
 		d.login("reviewer")
-		p := "/payment-accesses/" + d.required("access")
+		p := "/payment-accesses/" + d.required(key("access"))
 		b := d.browser("reviewer")
 		v := b.api("GET", p, "", nil)
 		rev := obj(v["current_revision"])
 		require(str(v, "account_id") == d.required("merchant-account") && str(v, "business_id") == d.required("business"), "review scope mismatch")
 		materials := obj(rev["materials"])
 		targets, _ := materials["notification_targets"].([]any)
-		require(len(targets) == 2 && str(v, "payment_method") == "alipay", "review method or target count mismatch")
+		require(len(targets) == 2 && str(v, "payment_method") == method, "review method or target count mismatch")
 		apps := map[string]bool{d.required("app/v1"): true, d.required("app/v2"): true}
 		domains, ok := materials["domains"].([]any)
 		require(ok && len(domains) == 1 && domains[0] == "merchant.aipay.test", "review operating domain mismatch")
@@ -413,12 +430,12 @@ func (d *driver) merchant() {
 			delete(apps, app)
 		}
 		h := sha256.Sum256(encoded(materials))
-		b.write("review", p+"/reviews", func() object {
+		b.write(key("review"), p+"/reviews", func() object {
 			return object{"expected_control_version": num(v, "control_version"), "expected_revision_version": num(rev, "version"), "materials_sha256": str(rev, "materials_sha256"), "decision": "approve", "reason": "核对演示业务及两应用通知来源", "evidence_sha256": b64.EncodeToString(h[:])}
 		})
-		s := d.bot("access-detail", "/access "+d.required("access"))
+		s := d.bot(key("access-detail"), "/access "+d.required(key("access")))
 		cmd := capture(`启用命令 (/access_enable [0-9a-f-]+ [0-9]+)`, s)
-		require(strings.Contains(d.bot("enable", cmd), "启用 true"), "access not enabled")
+		require(strings.Contains(d.bot(key("enable"), cmd), "启用 true"), "access not enabled")
 	})
 }
 func (d *driver) merchantRSA() *rsa.PrivateKey {

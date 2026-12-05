@@ -57,6 +57,8 @@ func newFakePluginctl(t *testing.T, d *driver) *fakePluginctl {
 			check(atomic(filepath.Join(args[4], "manifest.json"), encoded(manifest)))
 		case "package":
 			writeTestGatewayPackage(filepath.Dir(args[4]), filepath.Base(args[4]), file(filepath.Join(args[2], "manifest.json")))
+			return nil // ABI v4 emits the digests on replay.
+		case "replay":
 			return []byte("package_sha256 " + f.receipt + "\n")
 		case "inspect":
 			var m object
@@ -68,7 +70,7 @@ func newFakePluginctl(t *testing.T, d *driver) *fakePluginctl {
 				f.edit(view)
 			}
 			return encoded(view)
-		case "replay", "lint", "verify":
+		case "lint", "verify":
 		default:
 			t.Fatalf("unexpected pluginctl command %v", args)
 		}
@@ -117,7 +119,7 @@ func TestGatewayV4Pluginctl(t *testing.T) {
 	}
 	f.fail = ""
 	f.receipt = strings.Repeat("ff", 32)
-	if msg := failureText(build); !strings.Contains(msg, "differs from pluginctl package") {
+	if msg := failureText(build); !strings.Contains(msg, "differs from pluginctl replay") {
 		t.Fatal(msg)
 	}
 	for _, edit := range []func(object){

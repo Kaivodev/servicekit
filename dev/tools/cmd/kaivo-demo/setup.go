@@ -282,7 +282,7 @@ func (d *driver) uploadPackage(code, ref string) object {
 	hash, e := hex.DecodeString(d.required("hash/" + key))
 	check(e)
 	manifest, wasm := file(filepath.Join(pkg, "manifest.json")), file(filepath.Join(pkg, "plugin.wasm"))
-	p := d.checkGatewayPackage(code, pkg, manifest, wasm, d.gatewayRevision(ref, ref != ""), requestedPluginABI(ref), d.gatewayToolsFor(pkg))
+	p := d.checkGatewayPackage(code, pkg, manifest, wasm, d.gatewayRevision(ref, ref != ""), packageABI(code, requestedPluginABI(ref)), d.gatewayToolsFor(pkg))
 	require(p.abi == d.recordedPluginABI(key), "gateway package ABI changed since setup packages: "+code)
 	d.checkRecordedPartner(code, ref, p.abi)
 	require(bytes.Equal(p.digest, hash), "gateway package changed since setup packages")

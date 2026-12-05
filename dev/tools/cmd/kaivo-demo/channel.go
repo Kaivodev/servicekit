@@ -10,7 +10,7 @@ import (
 
 // Existing form-md5 installations resume the original ceremony checkpoints.
 func channelKey(variant, key string) string {
-	if variant == epayChannel || variant == liveVariant {
+	if variant == epayChannel || variant == liveVariant || referenceChannel(variant) {
 		return key + "/" + variant
 	}
 	return key
@@ -29,6 +29,10 @@ func simulatorAccount(code string) string {
 		return "md5-demo"
 	case epayChannel:
 		return "epay-demo"
+	case wechatChannel:
+		return "wechat-demo"
+	case epayV2Channel:
+		return "epay2-demo"
 	default:
 		stop("unknown demo channel %q", code)
 		return ""
@@ -63,11 +67,11 @@ func (d *driver) approveRiskVersion(label, version, channel, effectiveAt string,
 }
 
 type channelSpec struct {
-	name, minAmount, maxAmount string
-	priority                   int
-	tradeFile, queryFile       string
-	tradeKey, queryKey         string
-	tradeConfig, queryConfig   object
+	name, method, minAmount, maxAmount string
+	priority                           int
+	tradeFile, queryFile               string
+	tradeKey, queryKey                 string
+	tradeConfig, queryConfig           object
 }
 
 func channelSetup(code, address, timeout string) channelSpec {
@@ -75,12 +79,12 @@ func channelSetup(code, address, timeout string) channelSpec {
 		query := object{"gateway": address, "pid": "1001", unpaidTimeoutField: timeout}
 		trade := maps.Clone(query)
 		trade["product_name"] = "Demo payment"
-		return channelSpec{name: "Demo EPay V1", priority: 1, minAmount: "101", maxAmount: "10000000",
+		return channelSpec{name: "Demo EPay V1", method: "alipay", priority: 1, minAmount: "101", maxAmount: "10000000",
 			tradeFile: "handoff/epay.json", queryFile: "handoff/epay.json", tradeKey: "merchant_key", queryKey: "merchant_key",
 			tradeConfig: trade, queryConfig: query}
 	}
 	config := object{"account_id": simulatorAccount(code), "gateway": address}
-	return channelSpec{name: "Demo MD5", priority: 1, minAmount: "1", maxAmount: "100",
+	return channelSpec{name: "Demo MD5", method: "alipay", priority: 1, minAmount: "1", maxAmount: "100",
 		tradeFile: "handoff/trade.json", queryFile: "handoff/query.json", tradeKey: "shared", queryKey: "query_key",
 		tradeConfig: config, queryConfig: config}
 }
@@ -109,12 +113,21 @@ func (spec channelSpec) witnessSource(code string, creds map[string]string, conf
 	return ""
 }
 
+const verificationEnableStep = "核验账户与启用"
+
 func (d *driver) channels() {
 	if k, ok := d.demoEnvironment.(*kubeEnvironment); ok {
 		k.checkCashierOrigin()
 	}
 	d.login("operations")
-	for _, code := range d.selectedChannels() {
+	channels := d.selectedChannels()
+	// Publish both roles for each opt-in before the first channel enable.
+	for _, code := range channels {
+		if referenceChannel(code) {
+			d.publishChannelPlugins(code)
+		}
+	}
+	for _, code := range channels {
 		d.setupChannel(code)
 	}
 }
@@ -135,7 +148,7 @@ func (d *driver) channelConfiguration(spec channelSpec, channel, code, ref, sha 
 	require(len(digest) == 32, "payment requires a verified seller review in its configured development seller reviews file")
 	return object{
 		"channel_account_id": channel, "channel_code": code, "name": spec.name, "seller_account_id": seller,
-		"seller_review_sha256": b64.EncodeToString(digest), "payment_methods": []string{"alipay"}, "fiat_currency": "CNY",
+		"seller_review_sha256": b64.EncodeToString(digest), "payment_methods": []string{spec.method}, "fiat_currency": "CNY",
 		"min_amount_fiat_minor": spec.minAmount, "max_amount_fiat_minor": spec.maxAmount, "daily_limit_fiat_minor": "100000000",
 		"priority": spec.priority, "weight": 1, "config_json": accountConfigJSON(spec.tradeConfig), "enabled": enabled, "callback_source_cidrs": d.callbackCIDRs(),
 		"credentials_ref": ref, "credentials_sha256": sha,
@@ -158,7 +171,13 @@ func (d *driver) setupChannel(variant string) {
 		timeout = d.prepareEPayTimeout(variant).Value
 	}
 	var spec channelSpec
-	if live {
+	if referenceChannel(code) {
+		require(d.native(), "reference channels require a native stack")
+		if code == wechatChannel {
+			require(wechatCallbackTemplate(d.env("payment")["AIPAY_PLUGIN_CALLBACK_URL"]), "WeChat Pay requires /callback/c/{callback_key} without a query or fragment")
+		}
+		spec = referenceSpec(code, d.addresses().gateway, referenceAccount(code, d.input("inputs/upstream-sim/config.json")), d.setupManifest(code), d.setupManifest(code+"_verify"))
+	} else if live {
 		spec = liveChannelSpec(d.liveCredentials(), timeout)
 	} else {
 		spec = channelSetup(code, d.addresses().gateway, timeout)
@@ -170,8 +189,13 @@ func (d *driver) setupChannel(variant string) {
 		tradeStep, sealLabel = "商户密钥凭据", "seal-merchant-key"
 	}
 	step(tradeStep, func() {
-		creds := d.channelCredentials(variant, spec.tradeFile, spec.tradeKey)
-		require(len(creds) == 1 && creds[spec.tradeKey] != "", "missing trade credential")
+		var creds map[string]string
+		if referenceChannel(code) {
+			creds, _ = d.referenceCredentials(code, spec.tradeFile)
+		} else {
+			creds = d.channelCredentials(variant, spec.tradeFile, spec.tradeKey)
+			require(len(creds) == 1 && creds[spec.tradeKey] != "", "missing trade credential")
+		}
 		b := credentialBytes(creds)
 		r := op.write(key(sealLabel), "/channel-accounts/credentials", func() object {
 			return object{"channel_account_id": ch, "channel_code": code, "credentials_json": b64.EncodeToString(b)}
@@ -185,7 +209,12 @@ func (d *driver) setupChannel(variant string) {
 	submit := func(label, kind string, body object) object {
 		return op.approve(key(label), "payment", "/"+kind+"/requests", "/"+kind, body)
 	}
-	if !epay {
+	if code == wechatChannel {
+		step("Payment method", func() {
+			submit("method", "payment-methods", object{"change": object{"payment_method": spec.method, "name": "WeChat Pay", "enabled": true, "expected_control_version": 0}})
+		})
+	}
+	if code == md5Channel {
 		d.step("支付方式", func() {
 			submit("method", "payment-methods", object{"change": object{"payment_method": "alipay", "name": "支付宝", "enabled": true, "expected_control_version": 0}})
 		})
@@ -197,7 +226,7 @@ func (d *driver) setupChannel(variant string) {
 		submit("channel", "channel-accounts", object{"change": object{"configuration": config(false), "expected_control_version": 0}})
 	})
 	sides := []string{"channel"}
-	if !epay {
+	if code == md5Channel {
 		sides = append(sides, "merchant")
 	}
 	for _, side := range sides {
@@ -307,12 +336,19 @@ func (d *driver) setupChannel(variant string) {
 		witnessStep = "EPay 同钥凭据见证"
 	}
 	step(witnessStep, func() {
-		creds := d.channelCredentials(variant, spec.queryFile, spec.queryKey)
+		var creds map[string]string
 		source := "operator-file/EPAY_TEST_KEY"
-		if !live {
-			source = spec.witnessSource(code, creds, d.input("inputs/upstream-sim/config.json"))
+		if referenceChannel(code) {
+			var signer string
+			creds, signer = d.referenceCredentials(code+"_verify", spec.queryFile)
+			source = referenceWitness(code, signer, referenceAccount(code, d.input("inputs/upstream-sim/config.json")))
+		} else {
+			creds = d.channelCredentials(variant, spec.queryFile, spec.queryKey)
+			require(len(creds) == 1, "unexpected verification credential fields")
+			if !live {
+				source = spec.witnessSource(code, creds, d.input("inputs/upstream-sim/config.json"))
+			}
 		}
-		require(len(creds) == 1, "unexpected verification credential fields")
 		b := credentialBytes(creds)
 		sum := sha256.Sum256(b)
 		if epay {
@@ -324,7 +360,7 @@ func (d *driver) setupChannel(variant string) {
 		d.put(key("query-digest"), verifiedCredentialDigest(r, b))
 		d.put(key("query-ref"), str(r, "credentials_ref"))
 	})
-	step("核验账户与启用", func() {
+	step(verificationEnableStep, func() {
 		p := "/verification/accounts"
 		c := d.queryAccountConfig(variant, ch, verifyID, "Demo query", spec.queryConfig)
 		op.approve(key("verification-account"), "reconciliation", p+"/requests", p, object{"change": object{"expected_control_version": 0, "configuration": c}})

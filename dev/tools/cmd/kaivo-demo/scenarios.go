@@ -157,6 +157,13 @@ type tradeRun struct {
 }
 
 func scenarioOrder(scenario string) (amount, channel string) {
+	_, selected := referenceScenario(scenario)
+	switch selected {
+	case wechatChannel:
+		return "3.01", selected
+	case epayV2Channel:
+		return "3.11", selected
+	}
 	switch scenario {
 	case livePhase:
 		return "1.11", epayChannel
@@ -169,7 +176,7 @@ func scenarioOrder(scenario string) (amount, channel string) {
 }
 
 func (t tradeRun) setScenario(fields object) {
-	t.d.sim("PUT", "/__test/scenarios/"+simulatorAccount(t.channel)+"/"+t.order, fields)
+	t.d.sim("PUT", "/__test/scenarios/"+simulatorAccount(t.channel)+"/"+t.wireOrderID(), fields)
 }
 
 func (t tradeRun) step(label string, f func()) *result {
@@ -180,7 +187,11 @@ func (t tradeRun) step(label string, f func()) *result {
 const merchantReturnURL = "https://merchant.aipay.test/return"
 
 func (d *driver) createParams(number, amount string) url.Values {
-	return url.Values{"out_trade_no": {number}, "type": {"alipay"}, "name": {"阶段二担保"}, "money": {amount}, "notify_url": {d.addresses().notify + "/notify"}, "return_url": {merchantReturnURL}, "clientip": {"127.0.0.1"}, "method": {"web"}}
+	method := "alipay"
+	if _, channel := referenceScenario(d.history.Scenario); channel == wechatChannel {
+		method = "wxpay"
+	}
+	return url.Values{"out_trade_no": {number}, "type": {method}, "name": {"阶段二担保"}, "money": {amount}, "notify_url": {d.addresses().notify + "/notify"}, "return_url": {merchantReturnURL}, "clientip": {"127.0.0.1"}, "method": {"web"}}
 }
 
 // Resolve the immutable binding on the created order before using any upstream
@@ -214,6 +225,9 @@ func (t tradeRun) checkOrderRoute(row object) (order, code, money string) {
 			fmt.Sprintf("order routed to %s channel account %s instead of the EPay test upstream", code, account))
 	}
 	amount, expected := scenarioOrder(d.history.Scenario)
+	if referenceChannel(expected) {
+		require(row["channel_account_id"] == d.required("uuid/"+channelKey(expected, "channel")), "order routed to a different reference account")
+	}
 	require(code == expected, fmt.Sprintf("order %s routed to %s, expected %s", order, code, expected))
 	require(money == amount, "gateway order amount differs from scenario")
 	return order, code, money
@@ -238,11 +252,15 @@ func (d *driver) createEPayLink(proto string, params url.Values) (link, tradeNo 
 		return str(reply, "pay_info"), str(reply, "trade_no")
 	}
 	reply := d.epay(proto, "/mapi.php", params)
+	return v1Instruction(reply), str(reply, "trade_no")
+}
+
+func v1Instruction(reply object) string {
 	field := "payurl"
 	if reply[field] == nil || reply[field] == "" {
 		field = "qrcode"
 	}
-	return str(reply, field), str(reply, "trade_no")
+	return str(reply, field)
 }
 
 func (d *driver) trade(name, proto string) tradeRun {
@@ -331,7 +349,12 @@ func (t tradeRun) acknowledgedCallbacks() []object {
 	decode(d.sim("GET", "/__test/deliveries", nil), &rows)
 	matches := []object{}
 	for _, r := range rows {
-		if r["account_id"] == simulatorAccount(t.channel) && r["order_id"] == t.order && r["ack"] == true {
+		if r["account_id"] == simulatorAccount(t.channel) && r["order_id"] == t.wireOrderID() && r["ack"] == true {
+			if t.channel == wechatChannel {
+				require(num(r, "status_code") == http.StatusNoContent, "WeChat callback did not receive HTTP 204")
+			} else if t.channel == epayV2Channel {
+				require(num(r, "status_code") == http.StatusOK, "EPay V2 callback did not receive HTTP 200")
+			}
 			matches = append(matches, r)
 		}
 	}
@@ -430,7 +453,7 @@ func (t tradeRun) checkRelease(h object, recordObservations bool) {
 	issued, e := time.Parse(time.RFC3339Nano, str(auth[0], "issued_at"))
 	check(e)
 	require(!issued.Before(riskReleaseAt(h)), "release authorization predates risk deadline")
-	calls := t.d.rows("reconciliation", "reconciliation_verification_evidence", "SELECT id,verified_at FROM reconciliation_verification_evidence WHERE order_id=$1 AND eligible AND operation='query_payment' AND convert_from(record_json,'UTF8')::jsonb->>'Outcome'='paid'", t.order)
+	calls := t.verificationRows("SELECT id,verified_at FROM reconciliation_verification_evidence WHERE order_id=$1 AND eligible AND operation='query_payment' AND convert_from(record_json,'UTF8')::jsonb->>'Outcome'='paid'", "")
 	require(len(calls) > 0, "missing independent paid verification")
 	t.d.evidence("reconciliation_release", auth)
 	if recordObservations {
@@ -471,8 +494,17 @@ const cancellationObservations = `SELECT id,verified_at,convert_from(record_json
 	FROM reconciliation_verification_evidence AS e
 	WHERE order_id=$1 AND eligible AND operation='query_payment'`
 
+func (t tradeRun) verificationRows(query, ordering string) []object {
+	args := []any{t.order}
+	if referenceChannel(t.channel) {
+		query += " AND verification_account_id=$2 AND plugin_version_id=$3"
+		args = append(args, t.d.required("uuid/"+channelKey(t.channel, "verify-account")), t.d.required("plugin/"+t.channel+"_verify"))
+	}
+	return t.d.rows("reconciliation", "reconciliation_verification_evidence", query+ordering, args...)
+}
+
 func (t tradeRun) observations() []object {
-	return t.d.rows("reconciliation", "reconciliation_verification_evidence", cancellationObservations+" ORDER BY verified_at,id", t.order)
+	return t.verificationRows(cancellationObservations, " ORDER BY verified_at,id")
 }
 
 func (t tradeRun) awaitFirstUnpaid(configured string, limit time.Duration) (latePaymentTiming, []object) {
@@ -556,6 +588,16 @@ func (t tradeRun) inferredCloseEvidence() {
 	require(len(events) > 0, "missing cancellation verification request")
 }
 
+func (t tradeRun) requestMerchantClose(late bool) {
+	if t.channel != wechatChannel {
+		t.backdateUnpaid()
+	}
+	if late {
+		t.d.rows("reconciliation", "database forward warm-up", "SELECT 1 AS ok")
+	}
+	t.d.epay("v2", "/api/pay/close", url.Values{"out_trade_no": {t.number}})
+}
+
 func (d *driver) cancel(late bool) {
 	name := "未付"
 	if late {
@@ -563,13 +605,7 @@ func (d *driver) cancel(late bool) {
 	}
 	t := d.trade(name, "v2")
 	configured := d.env("reconciliation")[lateWindowEnv]
-	t.step("关单", func() {
-		t.backdateUnpaid()
-		if late {
-			d.rows("reconciliation", "database forward warm-up", "SELECT 1 AS ok")
-		}
-		d.epay("v2", "/api/pay/close", url.Values{"out_trade_no": {t.number}})
-	})
+	t.step("关单", func() { t.requestMerchantClose(late) })
 	if !late {
 		if d.scope == kLedgerCancelEvent {
 			t.archiveCancellationWork(true)
@@ -583,7 +619,11 @@ func (d *driver) cancel(late bool) {
 			// Keep the existing one-second tolerance for the merchant close scenario.
 			checkUnpaidSeparation(rows, window-time.Second)
 			d.evidence("independent_observations", rows)
-			t.inferredCloseEvidence()
+			if t.channel == wechatChannel {
+				t.wechatCloseEvidence()
+			} else {
+				t.inferredCloseEvidence()
+			}
 			t.finish(false)
 		})
 		return
@@ -808,7 +848,15 @@ func (d *driver) run(s string) {
 	} else if upstreamScenarios[s] == nil && !isMultiBot(s) {
 		d.orderSessions(s)
 	}
-	scenarios[s](d)
+	base, channel := referenceScenario(s)
+	switch {
+	case channel != "" && base == "duplicates":
+		d.releasedTrade(3)
+	case channel == wechatChannel && base == "cancel":
+		d.cancel(false)
+	default:
+		scenarios[base](d)
+	}
 	d.put("finished/"+d.scope, true)
 }
 
@@ -818,21 +866,25 @@ func (d *driver) orderSessions(s string) {
 		d.required("merchant-account")
 		d.login("seller")
 		d.login("operations")
-		// IAM ends an idle Telegram session after 30 minutes. A merchant logs in
-		// again with /start, which is idempotent for an existing registration.
-		reply := d.bot(fmt.Sprintf("session/%s/%d", s, time.Now().UnixNano()), "/start")
-		if !strings.Contains(reply, "注册或登录已完成") {
-			// IAM counts every /start for this user (setup and earlier scenarios
-			// included), so the driver's local estimate can be short. Retry once
-			// after a full registration window.
-			_, window := startPolicy(d.env("iam"))
-			d.trace(fmt.Sprintf("merchant /start was rejected, waiting one full registration window (%s) before retrying once", window+startMargin))
-			d.sleep(window + startMargin)
-			reply = d.bot(fmt.Sprintf("session/%s/%d", s, time.Now().UnixNano()), "/start")
-		}
-		require(strings.Contains(reply, "注册或登录已完成"), "merchant Telegram login refused")
+		d.refreshMerchantSession(s)
 		d.refreshMarket()
 	})
+}
+
+func (d *driver) refreshMerchantSession(label string) {
+	// IAM ends an idle Telegram session after 30 minutes. A merchant logs in
+	// again with /start, which is idempotent for an existing registration.
+	reply := d.bot(fmt.Sprintf("session/%s/%d", label, time.Now().UnixNano()), "/start")
+	if !strings.Contains(reply, "注册或登录已完成") {
+		// IAM counts every /start for this user (setup and earlier scenarios
+		// included), so the driver's local estimate can be short. Retry once
+		// after a full registration window.
+		_, window := startPolicy(d.env("iam"))
+		d.trace(fmt.Sprintf("merchant /start was rejected, waiting one full registration window (%s) before retrying once", window+startMargin))
+		d.sleep(window + startMargin)
+		reply = d.bot(fmt.Sprintf("session/%s/%d", label, time.Now().UnixNano()), "/start")
+	}
+	require(strings.Contains(reply, "注册或登录已完成"), "merchant Telegram login refused")
 }
 
 // This branch can resume after an independently authorized spend of the recipient funds.

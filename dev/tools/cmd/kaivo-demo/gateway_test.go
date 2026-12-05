@@ -470,7 +470,7 @@ func builtV4Manifest(familyRole string) object {
 }
 
 func TestGatewayV4CanonicalManifests(t *testing.T) {
-	for _, family := range []string{"sim-form-md5", "epay-v1", "sim-json-rsa"} {
+	for _, family := range []string{"sim-form-md5", "epay-v1", "sim-json-rsa", "wechat-v3", "epay-v2"} {
 		for _, role := range []string{"trade", "verify"} {
 			t.Run(family+"-"+role, func(t *testing.T) {
 				src := file(filepath.Join("testdata", "v4", family+"-"+role+".json"))

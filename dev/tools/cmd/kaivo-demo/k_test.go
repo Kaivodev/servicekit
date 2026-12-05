@@ -83,7 +83,7 @@ func TestQueryPauseSurvivesDriverRestart(t *testing.T) {
 	check(atomic(filepath.Join(root, "inputs/upstream-sim/config.json"), []byte(`{"environment":"test","control_token":"test"}`)))
 	now := time.Now().UTC()
 	pause := listenerPause{StartedAt: now, ResumeAt: now.Add(time.Minute)}
-	d.put(queryPauseKey, pause)
+	d.put("listener-pause/"+kQueryTransient, pause)
 
 	probes := 0
 	client := localHTTP
@@ -98,13 +98,13 @@ func TestQueryPauseSurvivesDriverRestart(t *testing.T) {
 		t.Fatal("probed the simulator during its saved pause")
 	}
 	var saved listenerPause
-	if !resumed.read(queryPauseKey, &saved) || saved != pause {
+	if !resumed.read("listener-pause/"+kQueryTransient, &saved) || saved != pause {
 		t.Fatal("the resumed driver changed the listener pause")
 	}
 	saved.requireActive()
 	saved.ResumeAt = now.Add(-2 * listenerResumeMargin)
 	expectFailure(t, saved.requireActive)
-	resumed.put(queryPauseKey, saved)
+	resumed.put("listener-pause/"+kQueryTransient, saved)
 	resumed.checkA144Environment(kQueryTransient, func() {})
 	if probes != 1 {
 		t.Fatal("missing control probe after the listener recovered")

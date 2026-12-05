@@ -372,7 +372,8 @@ func driverAt(root, repo, scope, dir string) *driver {
 	d := &driver{selection: allChannels, validity: defaultValidity, ctx: context.Background(), root: root, repo: repo, dir: dir, scope: scope, data: map[string]json.RawMessage{}, browsers: map[string]*browser{}, history: report{Scenario: scope, Started: time.Now().UTC().Format(time.RFC3339), Logs: filepath.Join(root, "logs")}}
 	// Automatic-refund checkpoints contain different orders, approvals and balance
 	// baselines. Retain them and the shared setup while starting a manual sample.
-	switch scope {
+	base, _ := referenceScenario(scope)
+	switch base {
 	case "refund-before-release", "refund-after-release", "dispute-refund-before-release", "dispute-refund-after-release", "refund-insufficient", disputeReturnPaid, disputePaidRefund:
 		d.scope += "/manual"
 		d.history.RefundFlow = "manual"

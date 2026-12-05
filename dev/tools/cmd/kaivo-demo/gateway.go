@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	md5Channel  = "sim_form_md5"
-	epayChannel = "epay_v1"
+	md5Channel    = "sim_form_md5"
+	epayChannel   = "epay_v1"
+	wechatChannel = "wechat_v3"
+	epayV2Channel = "epay_v2"
 )
 
 func pluginWorld(code string) string {
@@ -125,6 +127,9 @@ func gatewayPackage(code string, manifest, wasm []byte, expectedCommit string) g
 	require(bytes.Equal(canonical.Bytes(), manifest), fmt.Sprintf("manifest.json must contain canonical v%d bytes: %s", abi, code))
 	require(str(m, "type") == pluginWorld(code), "wrong plugin world: "+code)
 	require(str(m, "code") == code, "wrong plugin code: "+code)
+	if referenceChannel(strings.TrimSuffix(code, "_verify")) {
+		require(abi == 4, code+" requires ABI v4")
+	}
 	if abi == 4 {
 		require(m["abi_rc"] == json.Number("1"), code+" requires abi_rc 1")
 	}
@@ -193,6 +198,13 @@ func requestedPluginABI(ref string) int64 {
 		return 4
 	}
 	return 0
+}
+
+func packageABI(code string, requested int64) int64 {
+	if referenceChannel(strings.TrimSuffix(code, "_verify")) {
+		return 4
+	}
+	return requested
 }
 
 func v4PluginDir(code string) string {
@@ -275,7 +287,7 @@ func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
 	if prebuilt == "" {
 		source := d.gatewayCheckout(head, ref)
 		for _, code := range codes {
-			layouts[code] = selectPluginLayout(source, code, requested)
+			layouts[code] = selectPluginLayout(source, code, packageABI(code, requested))
 		}
 		tool = buildPluginctl(source, ref)
 		toolsFor = func(commit string) gatewayTools {
@@ -299,8 +311,9 @@ func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
 		}
 		d.liveStep(step, func() {
 			pkg := filepath.Join(packages, code)
-			expectedABI := requested
+			expectedABI := packageABI(code, requested)
 			var receipt []byte
+			receiptCommand := "package"
 			if prebuilt == "" {
 				layout := layouts[code]
 				expectedABI = layout.abi
@@ -312,7 +325,10 @@ func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
 				build := filepath.Join(dist, "build", code)
 				tool.run("build", "--plugin", layout.dir, "--out", build)
 				receipt = tool.run("package", "--dir", build, "--out", pkg)
-				tool.run("replay", "--dir", pkg, "--out", filepath.Join(dist, code+"-replay.json"))
+				replay := tool.run("replay", "--dir", pkg, "--out", filepath.Join(dist, code+"-replay.json"))
+				if layout.abi == 4 {
+					receiptCommand, receipt = "replay", replay
+				}
 			}
 			p := d.checkGatewayPackage(code, pkg, file(filepath.Join(pkg, "manifest.json")), file(filepath.Join(pkg, "plugin.wasm")), head, expectedABI, toolsFor)
 			fixtures, err := os.ReadDir(filepath.Join(pkg, "fixtures"))
@@ -320,7 +336,7 @@ func (d *driver) buildGatewayPackages(prebuilt, ref string, codes ...string) {
 			require(len(fixtures) > 0, "missing gateway package fixtures: "+code)
 			hash := hex.EncodeToString(p.digest)
 			if prebuilt == "" {
-				require(slices.Contains(strings.Split(string(receipt), "\n"), "package_sha256 "+hash), "package digest differs from pluginctl package output")
+				require(slices.Contains(strings.Split(string(receipt), "\n"), "package_sha256 "+hash), "package digest differs from pluginctl "+receiptCommand+" output")
 			}
 			fmt.Printf("%s source_commit %s package_sha256 %s\n", code, p.commit, hash)
 			d.evidence("commit", p.commit)

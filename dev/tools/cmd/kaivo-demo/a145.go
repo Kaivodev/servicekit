@@ -590,7 +590,7 @@ func (t tradeRun) payA145Cashier() {
 	var deliveries []object
 	decode(t.d.sim("GET", "/__test/deliveries", nil), &deliveries)
 	for _, delivery := range deliveries {
-		if delivery["account_id"] == simulatorAccount(t.channel) && delivery["order_id"] == t.order {
+		if delivery["account_id"] == simulatorAccount(t.channel) && delivery["order_id"] == t.wireOrderID() {
 			t.d.evidence("existing_cashier_payment", str(delivery, "event_id"))
 			return
 		}

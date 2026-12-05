@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -150,5 +151,21 @@ func callbackPrefixes(raw string) []string {
 }
 
 func (d *driver) selectedChannels() []string {
-	return strings.Split(d.selection, ",")
+	channels := strings.Split(d.selection, ",")
+	if !d.native() {
+		return channels
+	}
+	// The controller writes the marker after installing the simulator
+	// account, both private handoffs and the verification plugin mapping.
+	for _, code := range []string{wechatChannel, epayV2Channel} {
+		marker := strings.ReplaceAll(code, "_", "-") + ".enabled"
+		info, err := os.Lstat(filepath.Join(d.root, marker))
+		if os.IsNotExist(err) {
+			continue
+		}
+		check(err)
+		require(info.Mode().IsRegular(), "invalid native channel marker: "+marker)
+		channels = append(channels, code)
+	}
+	return channels
 }

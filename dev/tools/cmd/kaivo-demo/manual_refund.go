@@ -12,7 +12,12 @@ import (
 
 func (d *driver) refundTrade(name, protocol string) tradeRun {
 	t := d.trade(name, protocol)
-	require(t.amount == "1.00" && t.channel == md5Channel, "expected 1.00 CNY on form-md5")
+	amount, channel := scenarioOrder(d.history.Scenario)
+	if referenceChannel(channel) {
+		require(t.amount == amount && t.channel == channel, "refund order differs from its scenario route")
+	} else {
+		require(t.amount == "1.00" && t.channel == md5Channel, "expected 1.00 CNY on form-md5")
+	}
 	return t
 }
 
